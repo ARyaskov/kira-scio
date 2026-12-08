@@ -596,3 +596,100 @@ fn metadata_observes_changes_to_external_hdf5_data() {
     assert_eq!(metadata.stats.total_counts, 14.0);
     assert_eq!(metadata.marginals.cell_total_counts, [11.0, 3.0]);
 }
+
+fn dense_file(path: &std::path::Path, cells: usize, genes: usize) -> hdf5::File {
+    use hdf5::types::VarLenUnicode;
+
+    let file = hdf5::File::create(path).unwrap();
+    for (group, len, prefix) in [("obs", cells, "C"), ("var", genes, "G")] {
+        let labels: Vec<VarLenUnicode> = (0..len)
+            .map(|i| format!("{prefix}{i}").parse().unwrap())
+            .collect();
+        file.create_group(group)
+            .unwrap()
+            .new_dataset_builder()
+            .with_data(&labels)
+            .create("_index")
+            .unwrap();
+    }
+    file
+}
+
+#[test]
+fn dense_h5ad_streams_cell_blocks_within_the_read_budget() {
+    use kira_scio::ReadLimits;
+
+    let dir = common::temp_dir("dense_block_budget");
+    let path = dir.join("blocks.h5ad");
+    let (cells, genes) = (5, 20);
+    {
+        let file = dense_file(&path, cells, genes);
+        let mut values = vec![0.0_f64; cells * genes];
+        for (cell, gene, value) in [
+            (1, 0, 2.0),
+            (1, 19, -3.0),
+            (2, 4, f64::NAN),
+            (2, 11, 4.0),
+            (3, 1, f64::INFINITY),
+            (3, 19, 5.0),
+            (4, 0, -0.0),
+            (4, 3, 6.0),
+        ] {
+            values[cell * genes + gene] = value;
+        }
+        file.new_dataset::<f64>()
+            .shape((cells, genes))
+            .chunk((2, 5))
+            .create("X")
+            .unwrap()
+            .write_raw(&values)
+            .unwrap();
+    }
+
+    // Two converted f32 rows fit, while the full matrix exceeds the limit.
+    let limits = ReadLimits {
+        max_hdf5_dataset_bytes: 192,
+        ..ReadLimits::default()
+    };
+    let reader = Reader::new(&path).with_limits(limits);
+    assert_eq!(reader.read_shape().unwrap(), (5, 20));
+    let err = reader.read_matrix().unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError);
+    assert!(err.message.contains("(2, 4)"), "{err}");
+
+    let data = Reader::with_options(&path, lenient())
+        .with_limits(limits)
+        .read_all()
+        .unwrap();
+    assert_eq!(data.matrix.col_ptr, [0, 0, 2, 3, 4, 5]);
+    assert_eq!(data.matrix.row_idx, [0, 19, 11, 19, 3]);
+    assert_eq!(data.matrix.values, [2.0, -3.0, 4.0, 5.0, 6.0]);
+    assert_eq!(
+        data.metadata.marginals.cell_total_counts,
+        [0.0, -1.0, 4.0, 5.0, 6.0]
+    );
+    assert_eq!(data.metadata.report.dropped_non_finite, 2);
+    assert_eq!(data.metadata.report.explicit_zeros, 0);
+    assert_eq!(data.metadata.report.merged_duplicates, 0);
+}
+
+#[test]
+fn dense_h5ad_preserves_empty_axes() {
+    let dir = common::temp_dir("dense_empty_axes");
+    for (cells, genes) in [(0, 3), (3, 0), (0, 0)] {
+        let path = dir.join(format!("empty_{cells}_{genes}.h5ad"));
+        {
+            let file = dense_file(&path, cells, genes);
+            file.new_dataset::<f32>()
+                .shape((cells, genes))
+                .create("X")
+                .unwrap();
+        }
+        let data = Reader::new(&path).read_all().unwrap();
+        assert_eq!((data.matrix.n_cells, data.matrix.n_genes), (cells, genes));
+        assert_eq!(data.matrix.col_ptr, vec![0; cells + 1]);
+        assert!(data.matrix.row_idx.is_empty());
+        assert!(data.matrix.values.is_empty());
+        assert!(data.metadata.report.is_clean());
+    }
+}

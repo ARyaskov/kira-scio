@@ -146,6 +146,10 @@ Supported layouts:
 
 `ReaderOptions::h5ad_source` selects `/X`, `raw/X` or `layers/<name>`. In lenient mode, label counts are repaired against the selected matrix shape. Missing barcodes and gene IDs receive placeholders. Missing symbols fall back to the corresponding gene IDs. `.h5ad.gz` must be decompressed first.
 
+Dense matrices are read in blocks of cells and appended directly to CSC.
+The HDF5 buffer limit applies to each block and must accommodate at least one
+row for nonempty matrices. The entry limit still applies to the full shape.
+
 Test fixtures live in `tests/fixtures/h5ad` and are regenerated with `python3 tests/fixtures/h5ad/generate.py tests/fixtures/h5ad` (requires `anndata`, `h5py`, `scipy`).
 
 ## Matrix Market

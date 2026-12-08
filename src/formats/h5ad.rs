@@ -531,41 +531,70 @@ mod imp {
         report: &mut IngestReport,
         limits: ReadLimits,
     ) -> ScioResult<SoaCscMatrix> {
-        // The checked shape is (cells, genes), stored row-major.
+        const TARGET_BLOCK_BYTES: usize = 8 * 1024 * 1024;
+
         let (n_cells, n_genes) = shape;
-        let count = n_cells * n_genes;
-        check_read_buffer(count, size_of::<f32>(), limits, source)?;
-        let array: Vec<f32> = dataset.read_raw().map_err(|e| hdf5_err(e, source))?;
-        if array.len() != count {
-            return Err(parse_err(
-                "dense matrix element count does not match its shape",
-                source,
-            ));
+        if n_cells != 0 {
+            check_read_buffer(n_genes, size_of::<f32>(), limits, source)?;
+        }
+        let mut matrix = SoaCscMatrix {
+            n_cells,
+            n_genes,
+            col_ptr: Vec::with_capacity(n_cells + 1),
+            row_idx: Vec::new(),
+            values: Vec::new(),
+        };
+        matrix.col_ptr.push(0);
+        if n_cells == 0 || n_genes == 0 {
+            matrix.col_ptr.resize(n_cells + 1, 0);
+            return Ok(matrix);
         }
 
-        let mut triplets: Vec<(u32, u32, f32)> = Vec::new();
-        for cell in 0..n_cells {
-            for gene in 0..n_genes {
-                let v = array[cell * n_genes + gene];
-                if v == 0.0 {
-                    continue;
-                }
-                if !v.is_finite() {
-                    if strict {
-                        return Err(ScioError::new(
-                            ErrorCode::ValidationError,
-                            format!("non-finite value in dense /X at ({cell}, {gene}) (use strict=false to drop)"),
-                        )
-                        .with_path(source.to_path_buf()));
+        let row_bytes = n_genes * size_of::<f32>();
+        let block_bytes = TARGET_BLOCK_BYTES.min(limits.max_hdf5_dataset_bytes);
+        let mut block_rows = (block_bytes / row_bytes).max(1);
+        if let Some(chunk_rows) = dataset.chunk().and_then(|dims| dims.first().copied())
+            && (1..=block_rows).contains(&chunk_rows)
+        {
+            // Start each full read on a chunk boundary when the budget permits.
+            block_rows -= block_rows % chunk_rows;
+        }
+
+        // An AnnData row is a cell, so each input row produces one
+        // canonical CSC column with already ordered gene indices.
+        for start in (0..n_cells).step_by(block_rows) {
+            let end = start + block_rows.min(n_cells - start);
+            let block = dataset
+                .read_slice_2d::<f32, _>((start..end, 0..n_genes))
+                .map_err(|e| hdf5_err(e, source))?;
+            let values = block
+                .as_slice()
+                .filter(|values| values.len() == (end - start) * n_genes)
+                .ok_or_else(|| parse_err("invalid dense matrix block layout", source))?;
+            for (offset, row) in values.chunks_exact(n_genes).enumerate() {
+                for (gene, &value) in row.iter().enumerate() {
+                    if value == 0.0 {
+                        continue;
                     }
-                    report.dropped_non_finite += 1;
-                    continue;
+                    if !value.is_finite() {
+                        if strict {
+                            let cell = start + offset;
+                            let name = dataset.name();
+                            return Err(ScioError::new(
+                                ErrorCode::ValidationError,
+                                format!("non-finite value in dense {name} at ({cell}, {gene}) (use strict=false to drop)"),
+                            )
+                            .with_path(source));
+                        }
+                        report.dropped_non_finite += 1;
+                        continue;
+                    }
+                    matrix.row_idx.push(gene as u32);
+                    matrix.values.push(value);
                 }
-                triplets.push((cell as u32, gene as u32, v));
+                matrix.col_ptr.push(matrix.values.len() as u64);
             }
         }
-        let matrix = SoaCscMatrix::from_triplets(n_cells, n_genes, triplets, strict, report)
-            .map_err(|e| e.with_path(source))?;
         matrix.validate()?;
         Ok(matrix)
     }

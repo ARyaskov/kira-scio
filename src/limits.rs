@@ -15,6 +15,7 @@ pub struct ReadLimits {
     /// Maximum decoded bytes in one text line, including its line ending.
     pub max_line_bytes: usize,
     /// Maximum fixed-size read buffer or decoded label bytes per HDF5 dataset.
+    /// Dense H5AD applies the buffer limit to each block of cells.
     ///
     /// Native allocations, including variable-length payloads during decoding,
     /// are outside this limit.
