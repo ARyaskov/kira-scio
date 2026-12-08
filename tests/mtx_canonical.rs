@@ -336,3 +336,30 @@ fn malformed_entries_name_the_line() {
     assert_eq!(err.code, ErrorCode::ParseError);
     assert!(err.message.contains("line 4"), "{}", err.message);
 }
+
+#[test]
+fn explicit_matrix_path_wins_over_other_files_with_the_same_prefix() {
+    use std::io::Write;
+
+    let dir = temp_dir("exact_matrix");
+    let plain = dir.join("A_matrix.mtx");
+    let compressed = dir.join("A_matrix.mtx.gz");
+    write(
+        &plain,
+        "%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 1 4\n",
+    );
+    let mut encoder = flate2::write::GzEncoder::new(
+        std::fs::File::create(&compressed).unwrap(),
+        flate2::Compression::default(),
+    );
+    encoder
+        .write_all(b"%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 1 9\n")
+        .unwrap();
+    encoder.finish().unwrap();
+
+    for (path, expected) in [(&plain, 4.0), (&compressed, 9.0)] {
+        let data = Reader::new(path).read_all().unwrap();
+        assert_eq!(data.matrix.values, [expected]);
+        assert_eq!(data.metadata.provenance.source_path, *path);
+    }
+}

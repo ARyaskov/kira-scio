@@ -57,7 +57,7 @@ pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
 /// Single-pass entry point used by [`Reader::read_all`].
 pub(crate) fn read_mtx(path: &Path, strict: bool) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
     let ds = discover(path)?;
-    let matrix_reader = open_maybe_gz_existing(&ds.matrix)?;
+    let matrix_reader = open_maybe_gz(&ds.matrix)?;
     let mut parsed = parse_matrix_market(matrix_reader, &ds.matrix, strict)?;
     let mut report = std::mem::take(&mut parsed.report);
 
@@ -160,7 +160,7 @@ pub(crate) fn read_mtx(path: &Path, strict: bool) -> ScioResult<(InputMetadata, 
 /// the same transposition rule as [`read_mtx`], without reading entries.
 pub(crate) fn read_shape(path: &Path) -> ScioResult<ShapeProbe> {
     let ds = discover(path)?;
-    let reader = open_maybe_gz_existing(&ds.matrix)?;
+    let reader = open_maybe_gz(&ds.matrix)?;
     let mut n_rows = None::<usize>;
     let mut n_cols = None::<usize>;
     for (line_no, line) in reader.lines().enumerate() {
@@ -611,7 +611,7 @@ fn parse_features(
     strict: bool,
     report: &mut IngestReport,
 ) -> ScioResult<(Vec<String>, Vec<String>, Option<Vec<String>>)> {
-    let reader = open_maybe_gz_existing(path)?;
+    let reader = open_maybe_gz(path)?;
     let mut ids = Vec::<String>::new();
     let mut symbols = Vec::<String>::new();
     let mut types = Vec::<String>::new();
@@ -667,7 +667,7 @@ fn parse_features(
 }
 
 fn parse_barcodes(path: &Path, report: &mut IngestReport) -> ScioResult<Vec<String>> {
-    let reader = open_maybe_gz_existing(path)?;
+    let reader = open_maybe_gz(path)?;
     let mut out = Vec::new();
     for (i, line) in reader.lines().enumerate() {
         let line = line?;
@@ -700,6 +700,18 @@ pub fn discover(path: &Path) -> ScioResult<MtxDatasetPaths> {
             .parent()
             .ok_or_else(|| ScioError::new(ErrorCode::InvalidInputPath, "input has no parent"))?
             .to_path_buf();
+        let dir = if dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            dir
+        };
+        if !path.is_file() {
+            return Err(ScioError::new(
+                ErrorCode::MissingFile,
+                "matrix file is missing or is not a regular file",
+            )
+            .with_path(path));
+        }
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         // `Some(Some(p))` prefixed, `Some(None)` unprefixed file.
         (dir, Some(extract_prefix(file_name).map(str::to_string)))
@@ -718,8 +730,8 @@ pub fn discover(path: &Path) -> ScioResult<MtxDatasetPaths> {
             prefixes.insert(p.to_string());
         }
     }
-    let prefix = match explicit_prefix {
-        Some(p) => p,
+    let prefix = match &explicit_prefix {
+        Some(p) => p.clone(),
         None if prefixes.len() > 1 => {
             return Err(ScioError::new(
                 ErrorCode::ValidationError,
@@ -752,13 +764,17 @@ pub fn discover(path: &Path) -> ScioResult<MtxDatasetPaths> {
         None
     };
 
-    let matrix = lookup("matrix.mtx").ok_or_else(|| {
-        ScioError::new(
-            ErrorCode::MissingFile,
-            format!("missing matrix.mtx(.gz) in {}", input_dir.display()),
-        )
-        .with_path(input_dir.clone())
-    })?;
+    let matrix = if explicit_prefix.is_some() {
+        path.to_path_buf()
+    } else {
+        lookup("matrix.mtx").ok_or_else(|| {
+            ScioError::new(
+                ErrorCode::MissingFile,
+                format!("missing matrix.mtx(.gz) in {}", input_dir.display()),
+            )
+            .with_path(input_dir.clone())
+        })?
+    };
 
     let features = lookup("features.tsv");
     let genes = lookup("genes.tsv");
@@ -828,20 +844,18 @@ fn extract_prefix(name: &str) -> Option<&str> {
     None
 }
 
-pub(crate) fn open_maybe_gz_existing(path: &Path) -> ScioResult<BufReader<Box<dyn Read>>> {
-    let existing = crate::cache_paths::choose_existing(path).ok_or_else(|| {
-        ScioError::new(
-            ErrorCode::MissingFile,
-            format!("missing file: {}", path.display()),
-        )
-        .with_path(path.to_path_buf())
-    })?;
-    let f = File::open(&existing).map_err(|e| {
-        ScioError::new(ErrorCode::Io, e.to_string())
-            .with_path(existing.clone())
+fn open_maybe_gz(path: &Path) -> ScioResult<BufReader<Box<dyn Read>>> {
+    let f = File::open(path).map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            ErrorCode::MissingFile
+        } else {
+            ErrorCode::Io
+        };
+        ScioError::new(code, e.to_string())
+            .with_path(path)
             .with_source(e)
     })?;
-    if existing
+    if path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.eq_ignore_ascii_case("gz"))
