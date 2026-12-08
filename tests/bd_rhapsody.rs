@@ -37,9 +37,9 @@ fn mols_per_cell_csv_is_cell_major() {
         vec!["GENE_A", "GENE_B", "GENE_C"]
     );
     // Cell 1: GENE_A=5, GENE_C=1; cell 2: GENE_B=3.
-    assert_eq!(data.matrix.col_ptr, vec![0, 2, 3]);
-    assert_eq!(data.matrix.row_idx, vec![0, 2, 1]);
-    assert_eq!(data.matrix.values, vec![5.0, 1.0, 3.0]);
+    assert_eq!(data.matrix.col_ptr(), vec![0, 2, 3]);
+    assert_eq!(data.matrix.row_idx(), vec![0, 2, 1]);
+    assert_eq!(data.matrix.values(), vec![5.0, 1.0, 3.0]);
     assert_eq!(data.metadata.stats.nnz, 3);
     assert_eq!(data.metadata.stats.total_counts, 9.0);
 }

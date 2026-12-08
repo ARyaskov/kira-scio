@@ -75,9 +75,9 @@ proptest! {
         let expected = reference(&t);
         // Same set of stored coordinates and values.
         let mut got = BTreeMap::new();
-        for (col, w) in m.col_ptr.windows(2).enumerate() {
+        for (col, w) in m.col_ptr().windows(2).enumerate() {
             for k in w[0] as usize..w[1] as usize {
-                got.insert((col as u32, m.row_idx[k]), m.values[k]);
+                got.insert((col as u32, m.row_idx()[k]), m.values()[k]);
             }
         }
         prop_assert_eq!(&got, &expected);
@@ -104,8 +104,8 @@ proptest! {
         prop_assert!((by_cell - by_gene).abs() < 1e-6);
         let nnz_by_cell: u32 = mg.cell_n_features.iter().sum();
         let nnz_by_gene: u32 = mg.gene_n_cells.iter().sum();
-        prop_assert_eq!(nnz_by_cell as usize, m.values.len());
-        prop_assert_eq!(nnz_by_gene as usize, m.values.len());
+        prop_assert_eq!(nnz_by_cell as usize, m.values().len());
+        prop_assert_eq!(nnz_by_gene as usize, m.values().len());
         for f in &mg.cell_top_fraction {
             prop_assert!(f.is_finite());
         }
@@ -126,19 +126,19 @@ proptest! {
         let keep: Vec<bool> = (0..n_genes).map(|g| (seed >> (g % 64)) & 1 == 1).collect();
         let r = m.retain_genes(&keep).unwrap();
         prop_assert!(r.validate().is_ok());
-        prop_assert_eq!(r.n_cells, n_cells);
-        prop_assert_eq!(r.n_genes, keep.iter().filter(|k| **k).count());
+        prop_assert_eq!(r.n_cells(), n_cells);
+        prop_assert_eq!(r.n_genes(), keep.iter().filter(|k| **k).count());
         // Kept entries are exactly the original ones whose gene is kept.
-        let expected: usize = m.row_idx.iter().filter(|&&g| keep[g as usize]).count();
-        prop_assert_eq!(r.values.len(), expected);
+        let expected: usize = m.row_idx().iter().filter(|&&g| keep[g as usize]).count();
+        prop_assert_eq!(r.values().len(), expected);
         let kept_total: f32 = m
-            .row_idx
+            .row_idx()
             .iter()
-            .zip(&m.values)
+            .zip(m.values())
             .filter(|(g, _)| keep[**g as usize])
             .map(|(_, v)| *v)
             .sum();
-        let got_total: f32 = r.values.iter().sum();
+        let got_total: f32 = r.values().iter().sum();
         prop_assert!((kept_total - got_total).abs() < 1e-3);
     }
 
@@ -148,8 +148,8 @@ proptest! {
         write_mtx(&dir, n_cells, n_genes, &t);
         let from_file = matrix_from_reader(&dir);
         let (in_memory, _) = SoaCscMatrix::try_from_triplets(n_cells, n_genes, t).unwrap();
-        prop_assert_eq!(from_file.col_ptr, in_memory.col_ptr);
-        prop_assert_eq!(from_file.row_idx, in_memory.row_idx);
-        prop_assert_eq!(from_file.values, in_memory.values);
+        prop_assert_eq!(from_file.col_ptr(), in_memory.col_ptr());
+        prop_assert_eq!(from_file.row_idx(), in_memory.row_idx());
+        prop_assert_eq!(from_file.values(), in_memory.values());
     }
 }

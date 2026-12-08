@@ -10,7 +10,7 @@ fn assert_shape_matches(reader: &Reader) {
     let shape = reader.read_shape().unwrap();
     let data = reader.read_all().unwrap();
     assert_eq!(shape, (data.metadata.n_cells, data.metadata.n_genes));
-    assert_eq!(shape, (data.matrix.n_cells, data.matrix.n_genes));
+    assert_eq!(shape, (data.matrix.n_cells(), data.matrix.n_genes()));
 }
 
 #[test]

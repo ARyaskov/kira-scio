@@ -30,9 +30,9 @@ fn assert_reference_matrix(data: &kira_scio::CanonicalData) {
     assert_eq!(data.metadata.n_genes, 3);
     assert_eq!(data.metadata.barcodes, vec!["AAAC-1", "AAAG-1"]);
     assert_eq!(data.metadata.gene_ids, vec!["ENSG1", "ENSG2", "ENSG3"]);
-    assert_eq!(data.matrix.col_ptr, vec![0, 2, 3]);
-    assert_eq!(data.matrix.row_idx, vec![0, 2, 1]);
-    assert_eq!(data.matrix.values, vec![5.0, 1.0, 3.0]);
+    assert_eq!(data.matrix.col_ptr(), vec![0, 2, 3]);
+    assert_eq!(data.matrix.row_idx(), vec![0, 2, 1]);
+    assert_eq!(data.matrix.values(), vec![5.0, 1.0, 3.0]);
     assert_eq!(data.metadata.stats.nnz, 3);
     assert_eq!(data.metadata.stats.total_counts, 9.0);
     data.matrix.validate().unwrap();
@@ -82,9 +82,9 @@ fn categorical_symbols_and_int64_data() {
 #[test]
 fn messy_csr_is_canonicalized_losslessly() {
     let data = Reader::new(fixture("messy")).read_all().unwrap();
-    assert_eq!(data.matrix.col_ptr, vec![0, 2, 3]);
-    assert_eq!(data.matrix.row_idx, vec![0, 2, 1]);
-    assert_eq!(data.matrix.values, vec![6.0, 1.0, 3.0]);
+    assert_eq!(data.matrix.col_ptr(), vec![0, 2, 3]);
+    assert_eq!(data.matrix.row_idx(), vec![0, 2, 1]);
+    assert_eq!(data.matrix.values(), vec![6.0, 1.0, 3.0]);
     let r = &data.metadata.report;
     assert_eq!(r.explicit_zeros, 1);
     assert_eq!(r.merged_duplicates, 1);
@@ -101,9 +101,9 @@ fn non_finite_values_follow_strict_semantics() {
         .read_all()
         .unwrap();
     assert_eq!(data.metadata.report.dropped_non_finite, 1);
-    assert_eq!(data.matrix.col_ptr, vec![0, 1, 2]);
-    assert_eq!(data.matrix.row_idx, vec![1, 1]);
-    assert_eq!(data.matrix.values, vec![1.0, 2.0]);
+    assert_eq!(data.matrix.col_ptr(), vec![0, 1, 2]);
+    assert_eq!(data.matrix.row_idx(), vec![1, 1]);
+    assert_eq!(data.matrix.values(), vec![1.0, 2.0]);
 }
 
 #[test]
@@ -146,7 +146,7 @@ fn x_is_read_even_when_raw_counts_exist() {
     // raw/X is not consulted.
     let data = Reader::new(fixture("raw_layer")).read_all().unwrap();
     assert_eq!(data.metadata.n_cells, 2);
-    assert!(data.matrix.values.iter().all(|v| v.fract() != 0.0));
+    assert!(data.matrix.values().iter().all(|v| v.fract() != 0.0));
 }
 
 #[test]
@@ -181,9 +181,9 @@ fn feature_types_column_is_read_and_filterable() {
     .read_all()
     .unwrap();
     assert_eq!(data.metadata.gene_ids, vec!["ENSG1", "ENSG2"]);
-    assert_eq!(data.matrix.col_ptr, vec![0, 1, 2]);
-    assert_eq!(data.matrix.row_idx, vec![0, 1]);
-    assert_eq!(data.matrix.values, vec![5.0, 3.0]);
+    assert_eq!(data.matrix.col_ptr(), vec![0, 1, 2]);
+    assert_eq!(data.matrix.row_idx(), vec![0, 1]);
+    assert_eq!(data.matrix.values(), vec![5.0, 3.0]);
     assert_eq!(data.metadata.stats.max_count, 5.0);
     assert_eq!(data.metadata.report.excluded_features, 1);
 }
@@ -307,9 +307,9 @@ fn csr_duplicate_sum_overflow_is_reported() {
     assert_eq!(err.path.as_deref(), Some(path.as_path()));
 
     let data = Reader::with_options(&path, lenient()).read_all().unwrap();
-    assert_eq!(data.matrix.col_ptr, [0, 1, 2]);
-    assert_eq!(data.matrix.row_idx, [2, 1]);
-    assert_eq!(data.matrix.values, [1.0, 3.0]);
+    assert_eq!(data.matrix.col_ptr(), [0, 1, 2]);
+    assert_eq!(data.matrix.row_idx(), [2, 1]);
+    assert_eq!(data.matrix.values(), [1.0, 3.0]);
     assert_eq!(data.metadata.report.dropped_non_finite_sums, 1);
 }
 
@@ -359,9 +359,9 @@ fn sparse_orientations_keep_duplicate_order_and_repair_counts() {
                 .unwrap();
         }
         let data = Reader::with_options(&path, lenient()).read_all().unwrap();
-        assert_eq!(data.matrix.col_ptr, [0, 0, 2], "{layout}");
-        assert_eq!(data.matrix.row_idx, [0, 2], "{layout}");
-        assert_eq!(data.matrix.values, [1.0, 4.0], "{layout}");
+        assert_eq!(data.matrix.col_ptr(), [0, 0, 2], "{layout}");
+        assert_eq!(data.matrix.row_idx(), [0, 2], "{layout}");
+        assert_eq!(data.matrix.values(), [1.0, 4.0], "{layout}");
         assert_eq!(data.metadata.marginals.cell_total_counts, [0.0, 5.0]);
         assert_eq!(data.metadata.marginals.gene_total_counts, [1.0, 0.0, 4.0]);
         let report = &data.metadata.report;
@@ -427,7 +427,7 @@ fn h5ad_label_count_mismatches_follow_strictness() {
     assert_eq!(data.metadata.barcodes, ["CELL1", "CELL2"]);
     assert_eq!(data.metadata.gene_ids, ["ENSG1", "ENSG2", "gene_00000003"]);
     assert_eq!(data.metadata.gene_symbols, ["A", "ENSG2", "gene_00000003"]);
-    assert_eq!(data.matrix.values, [5.0, 9000.0, 3.0, 8000.0]);
+    assert_eq!(data.matrix.values(), [5.0, 9000.0, 3.0, 8000.0]);
     assert!(data.metadata.feature_types.is_some());
     let report = &data.metadata.report;
     use kira_scio::CountMismatch;
@@ -463,7 +463,7 @@ fn h5ad_label_count_mismatches_follow_strictness() {
     );
     assert_eq!(filtered.read_shape().unwrap(), (2, 2));
     let data = filtered.read_all().unwrap();
-    assert_eq!(data.matrix.values, [5.0, 3.0]);
+    assert_eq!(data.matrix.values(), [5.0, 3.0]);
     assert_eq!(data.metadata.report.excluded_features, 1);
     assert!(!data.metadata.report.feature_type_filter_skipped);
 }
@@ -493,7 +493,7 @@ fn h5ad_rejects_invalid_feature_types_in_strict_shape_and_full_reads() {
     );
     assert_eq!(lenient.read_shape().unwrap(), (2, 3));
     let data = lenient.read_all().unwrap();
-    assert_eq!(data.matrix.n_genes, 3);
+    assert_eq!(data.matrix.n_genes(), 3);
     assert_eq!(data.metadata.feature_types, None);
     let report = &data.metadata.report;
     assert!(report.feature_type_filter_skipped);
@@ -566,7 +566,7 @@ fn h5ad_raw_symbol_mismatch_is_isolated_to_the_selected_matrix() {
             found: 4
         })
     );
-    assert_eq!(data.matrix.values, [5.0, 1.0, 3.0]);
+    assert_eq!(data.matrix.values(), [5.0, 1.0, 3.0]);
 }
 
 #[test]
@@ -591,7 +591,7 @@ fn metadata_observes_changes_to_external_hdf5_data() {
             .write_raw(&[10.0_f32, 1.0, 3.0])
             .unwrap();
     }
-    assert_eq!(reader.read_matrix().unwrap().values, [10.0, 1.0, 3.0]);
+    assert_eq!(reader.read_matrix().unwrap().values(), [10.0, 1.0, 3.0]);
     let metadata = reader.read_metadata().unwrap();
     assert_eq!(metadata.stats.total_counts, 14.0);
     assert_eq!(metadata.marginals.cell_total_counts, [11.0, 3.0]);
@@ -661,9 +661,9 @@ fn dense_h5ad_streams_cell_blocks_within_the_read_budget() {
         .with_limits(limits)
         .read_all()
         .unwrap();
-    assert_eq!(data.matrix.col_ptr, [0, 0, 2, 3, 4, 5]);
-    assert_eq!(data.matrix.row_idx, [0, 19, 11, 19, 3]);
-    assert_eq!(data.matrix.values, [2.0, -3.0, 4.0, 5.0, 6.0]);
+    assert_eq!(data.matrix.col_ptr(), [0, 0, 2, 3, 4, 5]);
+    assert_eq!(data.matrix.row_idx(), [0, 19, 11, 19, 3]);
+    assert_eq!(data.matrix.values(), [2.0, -3.0, 4.0, 5.0, 6.0]);
     assert_eq!(
         data.metadata.marginals.cell_total_counts,
         [0.0, -1.0, 4.0, 5.0, 6.0]
@@ -686,10 +686,13 @@ fn dense_h5ad_preserves_empty_axes() {
                 .unwrap();
         }
         let data = Reader::new(&path).read_all().unwrap();
-        assert_eq!((data.matrix.n_cells, data.matrix.n_genes), (cells, genes));
-        assert_eq!(data.matrix.col_ptr, vec![0; cells + 1]);
-        assert!(data.matrix.row_idx.is_empty());
-        assert!(data.matrix.values.is_empty());
+        assert_eq!(
+            (data.matrix.n_cells(), data.matrix.n_genes()),
+            (cells, genes)
+        );
+        assert_eq!(data.matrix.col_ptr(), vec![0; cells + 1]);
+        assert!(data.matrix.row_idx().is_empty());
+        assert!(data.matrix.values().is_empty());
         assert!(data.metadata.report.is_clean());
     }
 }

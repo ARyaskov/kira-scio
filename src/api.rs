@@ -258,12 +258,15 @@ impl Reader {
                 (m, mx)
             }
         };
-        if metadata.n_cells != matrix.n_cells || metadata.n_genes != matrix.n_genes {
+        if metadata.n_cells != matrix.n_cells() || metadata.n_genes != matrix.n_genes() {
             return Err(ScioError::new(
                 ErrorCode::DimensionMismatch,
                 format!(
                     "metadata/matrix dimensions mismatch: metadata={}x{}, matrix={}x{}",
-                    metadata.n_cells, metadata.n_genes, matrix.n_cells, matrix.n_genes
+                    metadata.n_cells,
+                    metadata.n_genes,
+                    matrix.n_cells(),
+                    matrix.n_genes()
                 ),
             )
             .with_path(self.input.clone()));
@@ -344,7 +347,7 @@ impl Reader {
         metadata.gene_ids = filter(&metadata.gene_ids);
         metadata.gene_symbols = filter(&metadata.gene_symbols);
         metadata.feature_types = Some(filter(types));
-        metadata.n_genes = matrix.n_genes;
+        metadata.n_genes = matrix.n_genes();
         metadata.report.excluded_features = excluded;
         Ok(())
     }
@@ -390,7 +393,7 @@ mod tests {
                 ..ReaderOptions::default()
             },
         );
-        assert_eq!(reader.read_matrix().unwrap().values, [2.0]);
+        assert_eq!(reader.read_matrix().unwrap().values(), [2.0]);
         assert_eq!(qc_calls::counts(), (0, 0));
 
         let data = reader.read_all().unwrap();
@@ -403,7 +406,7 @@ mod tests {
         assert_eq!(metadata.marginals.cell_top_fraction, [1.0]);
         assert_eq!(qc_calls::counts(), (1, 1));
 
-        assert_eq!(reader.read_matrix().unwrap().values, [2.0]);
+        assert_eq!(reader.read_matrix().unwrap().values(), [2.0]);
         assert_eq!(qc_calls::counts(), (1, 1));
     }
 

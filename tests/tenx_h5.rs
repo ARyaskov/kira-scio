@@ -29,9 +29,9 @@ fn assert_reference(data: &kira_scio::CanonicalData) {
         vec!["ENSG1", "ENSG2", "CD3_TotalSeqB"]
     );
     assert_eq!(data.metadata.gene_symbols, vec!["A", "B", "CD3_TotalSeqB"]);
-    assert_eq!(data.matrix.col_ptr, vec![0, 2, 3]);
-    assert_eq!(data.matrix.row_idx, vec![0, 2, 1]);
-    assert_eq!(data.matrix.values, vec![5.0, 1.0, 3.0]);
+    assert_eq!(data.matrix.col_ptr(), vec![0, 2, 3]);
+    assert_eq!(data.matrix.row_idx(), vec![0, 2, 1]);
+    assert_eq!(data.matrix.values(), vec![5.0, 1.0, 3.0]);
     assert!(data.metadata.stats.is_integer);
     assert!(data.metadata.report.is_clean());
     data.matrix.validate().unwrap();
@@ -68,7 +68,7 @@ fn cell_ranger_v3_layout_with_feature_types() {
     .read_all()
     .unwrap();
     assert_eq!(gex.metadata.gene_ids, vec!["ENSG1", "ENSG2"]);
-    assert_eq!(gex.matrix.values, vec![5.0, 3.0]);
+    assert_eq!(gex.matrix.values(), vec![5.0, 3.0]);
     assert_eq!(gex.metadata.report.excluded_features, 1);
 }
 
@@ -93,8 +93,8 @@ fn multi_genome_v2_files_are_rejected_clearly() {
 fn read_metadata_and_read_matrix_agree_with_read_all() {
     let md = Reader::new(fixture("v3_filtered")).read_metadata().unwrap();
     let mx = Reader::new(fixture("v3_filtered")).read_matrix().unwrap();
-    assert_eq!(md.n_cells, mx.n_cells);
-    assert_eq!(md.stats.nnz, mx.values.len());
+    assert_eq!(md.n_cells, mx.n_cells());
+    assert_eq!(md.stats.nnz, mx.values().len());
 }
 
 #[test]
@@ -154,9 +154,9 @@ fn unsorted_columns_are_reduced_without_mixing_cells() {
             .unwrap();
     }
     let data = Reader::new(&path).read_all().unwrap();
-    assert_eq!(data.matrix.col_ptr, [0, 1, 2]);
-    assert_eq!(data.matrix.row_idx, [0, 1]);
-    assert_eq!(data.matrix.values, [11.0, 2.0]);
+    assert_eq!(data.matrix.col_ptr(), [0, 1, 2]);
+    assert_eq!(data.matrix.row_idx(), [0, 1]);
+    assert_eq!(data.matrix.values(), [11.0, 2.0]);
     assert_eq!(data.metadata.report.merged_duplicates, 2);
     assert!(data.metadata.report.is_lossless());
     data.matrix.validate().unwrap();
@@ -203,7 +203,7 @@ fn short_feature_type_columns_follow_strictness() {
     );
     assert_eq!(lenient.read_shape().unwrap(), (2, 3));
     let data = lenient.read_all().unwrap();
-    assert_eq!(data.matrix.values, [5.0, 1.0, 3.0]);
+    assert_eq!(data.matrix.values(), [5.0, 1.0, 3.0]);
     assert_eq!(data.metadata.feature_types, None);
     assert!(data.metadata.report.feature_type_filter_skipped);
     assert_eq!(

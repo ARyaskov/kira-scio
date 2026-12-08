@@ -285,8 +285,8 @@ mod imp {
         log_report(path, &report);
         let metadata = InputMetadata {
             format: "h5ad".to_string(),
-            n_cells: matrix.n_cells,
-            n_genes: matrix.n_genes,
+            n_cells: matrix.n_cells(),
+            n_genes: matrix.n_genes(),
             gene_ids,
             gene_symbols,
             barcodes,
@@ -537,18 +537,20 @@ mod imp {
         if n_cells != 0 {
             check_read_buffer(n_genes, size_of::<f32>(), limits, source)?;
         }
-        let mut matrix = SoaCscMatrix {
-            n_cells,
-            n_genes,
-            col_ptr: Vec::with_capacity(n_cells + 1),
-            row_idx: Vec::new(),
-            values: Vec::new(),
-        };
-        matrix.col_ptr.push(0);
         if n_cells == 0 || n_genes == 0 {
-            matrix.col_ptr.resize(n_cells + 1, 0);
-            return Ok(matrix);
+            return SoaCscMatrix::try_from_csc(
+                n_cells,
+                n_genes,
+                vec![0; n_cells + 1],
+                Vec::new(),
+                Vec::new(),
+            )
+            .map_err(|e| e.with_path(source));
         }
+        let mut col_ptr = Vec::with_capacity(n_cells + 1);
+        let mut row_idx = Vec::new();
+        let mut values = Vec::new();
+        col_ptr.push(0);
 
         let row_bytes = n_genes * size_of::<f32>();
         let block_bytes = TARGET_BLOCK_BYTES.min(limits.max_hdf5_dataset_bytes);
@@ -567,11 +569,11 @@ mod imp {
             let block = dataset
                 .read_slice_2d::<f32, _>((start..end, 0..n_genes))
                 .map_err(|e| hdf5_err(e, source))?;
-            let values = block
+            let block_values = block
                 .as_slice()
                 .filter(|values| values.len() == (end - start) * n_genes)
                 .ok_or_else(|| parse_err("invalid dense matrix block layout", source))?;
-            for (offset, row) in values.chunks_exact(n_genes).enumerate() {
+            for (offset, row) in block_values.chunks_exact(n_genes).enumerate() {
                 for (gene, &value) in row.iter().enumerate() {
                     if value == 0.0 {
                         continue;
@@ -589,13 +591,13 @@ mod imp {
                         report.dropped_non_finite += 1;
                         continue;
                     }
-                    matrix.row_idx.push(gene as u32);
-                    matrix.values.push(value);
+                    row_idx.push(gene as u32);
+                    values.push(value);
                 }
-                matrix.col_ptr.push(matrix.values.len() as u64);
+                col_ptr.push(values.len() as u64);
             }
         }
-        matrix.validate()?;
-        Ok(matrix)
+        SoaCscMatrix::try_from_csc(n_cells, n_genes, col_ptr, row_idx, values)
+            .map_err(|e| e.with_path(source))
     }
 }

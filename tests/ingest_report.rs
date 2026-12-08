@@ -82,9 +82,9 @@ fn mtx_lenient_mode_records_every_repair() {
     assert!(!r.bom_stripped);
 
     // The matrix itself is what survived: (0,0)=1 and (1,0)=5.
-    assert_eq!(data.matrix.col_ptr, vec![0, 1, 2]);
-    assert_eq!(data.matrix.row_idx, vec![0, 0]);
-    assert_eq!(data.matrix.values, vec![1.0, 5.0]);
+    assert_eq!(data.matrix.col_ptr(), vec![0, 1, 2]);
+    assert_eq!(data.matrix.row_idx(), vec![0, 0]);
+    assert_eq!(data.matrix.values(), vec![1.0, 5.0]);
     assert_eq!(data.metadata.gene_ids, vec!["ENSG1", "gene_00000002"]);
     assert_eq!(data.metadata.barcodes, vec!["C1", "C2"]);
 }

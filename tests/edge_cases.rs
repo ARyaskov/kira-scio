@@ -152,5 +152,5 @@ fn p1_read_all_succeeds_on_single_pass() {
     let data = Reader::new(&d).read_all().unwrap();
     assert_eq!(data.metadata.n_cells, 2);
     assert_eq!(data.metadata.n_genes, 2);
-    assert_eq!(data.matrix.row_idx.len(), 2);
+    assert_eq!(data.matrix.row_idx().len(), 2);
 }

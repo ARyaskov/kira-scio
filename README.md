@@ -51,6 +51,31 @@ HDF5 metadata reads parse the input each time because HDF5 may reference data
 in external files. The cache is never populated by `read_matrix()`. Update
 source files between reads to obtain a consistent dataset snapshot.
 
+### CSC arrays
+
+`SoaCscMatrix` exposes dimensions with `n_cells()` and `n_genes()`.
+Use `col_ptr()`, `row_idx()`, and `values()` to borrow its storage as slices.
+Code that previously read public fields should use these methods.
+
+To import cached CSC data, pass the owned arrays to
+`SoaCscMatrix::try_from_csc`. The constructor retains the existing
+allocations and validates the dimensions, offsets, row ordering, and stored
+values. For coordinate lists that still need sorting and deduplication, use
+`SoaCscMatrix::try_from_triplets`.
+
+```rust
+use kira_scio::SoaCscMatrix;
+
+let matrix = SoaCscMatrix::try_from_csc(
+    2, // cell columns
+    3, // gene rows
+    vec![0, 2, 3],
+    vec![0, 2, 1],
+    vec![5.0, 1.0, 3.0],
+)?;
+assert_eq!(matrix.col_ptr(), [0, 2, 3]);
+```
+
 ## Options
 
 ```rust

@@ -59,7 +59,7 @@ fn mtx_counts_records_beyond_the_declared_size_in_lenient_mode() {
         })
         .read_all()
         .unwrap();
-    assert_eq!(data.matrix.values, [9.0]);
+    assert_eq!(data.matrix.values(), [9.0]);
     assert_eq!(data.metadata.report.entry_count_mismatch.unwrap().found, 2);
 }
 
@@ -85,7 +85,7 @@ fn text_budget_counts_decoded_gzip_bytes_and_accepts_exact_limits() {
     };
     let reader = Reader::new(&path).with_limits(limits);
     assert_eq!(reader.read_shape().unwrap(), (1, 1));
-    assert_eq!(reader.read_matrix().unwrap().values, [1.0]);
+    assert_eq!(reader.read_matrix().unwrap().values(), [1.0]);
 
     for reduced in [
         ReadLimits {
@@ -209,7 +209,7 @@ fn h5ad_limits_dense_entries_and_sparse_read_buffers() {
             })
             .read_matrix()
             .unwrap()
-            .values,
+            .values(),
         [6.0, 1.0, 3.0]
     );
 }

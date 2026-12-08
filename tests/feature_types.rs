@@ -60,10 +60,10 @@ fn gene_expression_filter_drops_antibody_features() {
         Some(&["Gene Expression", "Gene Expression"].map(String::from)[..])
     );
     // Matrix renumbered and statistics recomputed on the kept features.
-    assert_eq!(data.matrix.n_genes, 2);
-    assert_eq!(data.matrix.col_ptr, vec![0, 2, 3]);
-    assert_eq!(data.matrix.row_idx, vec![0, 1, 1]);
-    assert_eq!(data.matrix.values, vec![5.0, 7.0, 1.0]);
+    assert_eq!(data.matrix.n_genes(), 2);
+    assert_eq!(data.matrix.col_ptr(), vec![0, 2, 3]);
+    assert_eq!(data.matrix.row_idx(), vec![0, 1, 1]);
+    assert_eq!(data.matrix.values(), vec![5.0, 7.0, 1.0]);
     assert_eq!(data.metadata.stats.nnz, 3);
     assert_eq!(data.metadata.stats.max_count, 7.0);
     assert_eq!(data.metadata.stats.total_counts, 13.0);
@@ -92,7 +92,7 @@ fn only_filter_selects_named_modalities_case_insensitively() {
     .read_all()
     .unwrap();
     assert_eq!(data.metadata.gene_ids, vec!["CD3_TotalSeqB"]);
-    assert_eq!(data.matrix.values, vec![90000.0, 80000.0]);
+    assert_eq!(data.matrix.values(), vec![90000.0, 80000.0]);
     assert_eq!(data.metadata.report.excluded_features, 2);
 }
 
@@ -109,7 +109,7 @@ fn filter_matching_nothing_yields_an_empty_gene_axis() {
     .unwrap();
     assert_eq!(data.metadata.n_genes, 0);
     assert_eq!(data.metadata.n_cells, 2);
-    assert_eq!(data.matrix.col_ptr, vec![0, 0, 0]);
+    assert_eq!(data.matrix.col_ptr(), vec![0, 0, 0]);
     assert_eq!(data.metadata.stats.nnz, 0);
     assert_eq!(data.metadata.stats.sparsity, 1.0);
 }

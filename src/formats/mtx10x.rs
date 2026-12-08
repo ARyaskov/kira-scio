@@ -131,13 +131,12 @@ pub(crate) fn read_mtx(
         &mut report,
     )
     .map_err(|e| e.with_path(&ds.matrix))?;
-    matrix.validate()?;
     log_report(&ds.matrix, &report);
 
     let metadata = InputMetadata {
         format: "mtx10x".to_string(),
-        n_cells: matrix.n_cells,
-        n_genes: matrix.n_genes,
+        n_cells: matrix.n_cells(),
+        n_genes: matrix.n_genes(),
         gene_ids,
         gene_symbols,
         barcodes,

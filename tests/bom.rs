@@ -16,8 +16,8 @@ fn dense_gene_major_header_with_bom() {
     let data = Reader::new(&p).read_all().unwrap();
     assert_eq!(data.metadata.barcodes, vec!["C1", "C2"]);
     assert_eq!(data.metadata.gene_ids, vec!["G1", "G2"]);
-    assert_eq!(data.matrix.col_ptr, vec![0, 1, 3]);
-    assert_eq!(data.matrix.values, vec![1.0, 2.0, 3.0]);
+    assert_eq!(data.matrix.col_ptr(), vec![0, 1, 3]);
+    assert_eq!(data.matrix.values(), vec![1.0, 2.0, 3.0]);
 }
 
 #[test]
@@ -50,7 +50,7 @@ fn mtx_triplet_files_with_bom() {
     assert_eq!(data.metadata.gene_ids, vec!["ENSG1", "ENSG2"]);
     assert_eq!(data.metadata.gene_symbols, vec!["A", "B"]);
     assert_eq!(data.metadata.barcodes, vec!["AAAC-1"]);
-    assert_eq!(data.matrix.values, vec![5.0, 6.0]);
+    assert_eq!(data.matrix.values(), vec![5.0, 6.0]);
 }
 
 #[test]

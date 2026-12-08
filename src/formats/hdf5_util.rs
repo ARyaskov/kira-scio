@@ -323,21 +323,34 @@ pub(crate) fn compressed_to_csc(
         kept -= 1;
     }
 
-    let mut matrix = match major_axis {
-        MajorAxis::Cells => columns_from_cells(&indptr, &indices, data, kept, n_genes),
+    let mut columns = match major_axis {
+        MajorAxis::Cells => columns_from_cells(&indptr, &indices, data, kept),
         #[cfg(feature = "h5ad")]
         MajorAxis::Genes => {
-            let matrix = columns_from_genes(&indptr, &indices, &data, kept, n_cells);
+            let columns = columns_from_genes(&indptr, &indices, &data, kept, n_cells);
             drop(data);
-            matrix
+            columns
         }
     };
     drop(indices);
 
-    canonicalize_columns(&mut matrix, major_axis, strict, report)
+    canonicalize_columns(&mut columns, major_axis, strict, report)
         .map_err(|e| e.with_path(source))?;
-    matrix.validate()?;
-    Ok(matrix)
+    SoaCscMatrix::try_from_csc(
+        n_cells,
+        n_genes,
+        columns.col_ptr,
+        columns.row_idx,
+        columns.values,
+    )
+    .map_err(|e| e.with_path(source))
+}
+
+// Scratch arrays may contain unordered or repeated indices until finalized.
+struct CscBuffers {
+    col_ptr: Vec<u64>,
+    row_idx: Vec<u32>,
+    values: Vec<f32>,
 }
 
 /// Cell-major input already has the output column layout. Reuse the data
@@ -347,9 +360,7 @@ fn columns_from_cells(
     indices: &[i64],
     mut values: Vec<f32>,
     kept: usize,
-    n_genes: usize,
-) -> SoaCscMatrix {
-    let n_cells = indptr.len() - 1;
+) -> CscBuffers {
     let mut row_idx = Vec::with_capacity(kept);
     let mut col_ptr = Vec::with_capacity(indptr.len());
     if kept == values.len() {
@@ -372,9 +383,7 @@ fn columns_from_cells(
             values.shrink_to_fit();
         }
     }
-    SoaCscMatrix {
-        n_cells,
-        n_genes,
+    CscBuffers {
         col_ptr,
         row_idx,
         values,
@@ -390,8 +399,7 @@ fn columns_from_genes(
     data: &[f32],
     kept: usize,
     n_cells: usize,
-) -> SoaCscMatrix {
-    let n_genes = indptr.len() - 1;
+) -> CscBuffers {
     let mut col_ptr = vec![0u64; n_cells + 1];
     for (&cell, &value) in indices.iter().zip(data) {
         if value != 0.0 {
@@ -416,9 +424,7 @@ fn columns_from_genes(
             }
         }
     }
-    SoaCscMatrix {
-        n_cells,
-        n_genes,
+    CscBuffers {
         col_ptr,
         row_idx,
         values,
@@ -428,7 +434,7 @@ fn columns_from_genes(
 /// Finish the CSC in place: only unsorted cell-major columns need a stable
 /// sort, and only repeated rows need the duplicate reduction.
 fn canonicalize_columns(
-    matrix: &mut SoaCscMatrix,
+    columns: &mut CscBuffers,
     major_axis: MajorAxis,
     strict: bool,
     report: &mut IngestReport,
@@ -436,19 +442,20 @@ fn canonicalize_columns(
     let mut scratch = Vec::new();
     let mut start = 0;
     let mut write = 0;
-    for cell in 0..matrix.n_cells {
-        let end = matrix.col_ptr[cell + 1] as usize;
-        matrix.col_ptr[cell] = write as u64;
-        let rows = &mut matrix.row_idx[start..end];
+    let n_cells = columns.col_ptr.len() - 1;
+    for cell in 0..n_cells {
+        let end = columns.col_ptr[cell + 1] as usize;
+        columns.col_ptr[cell] = write as u64;
+        let rows = &mut columns.row_idx[start..end];
         if rows.is_sorted_by(|a, b| a < b) {
             if write != start {
-                matrix.row_idx.copy_within(start..end, write);
-                matrix.values.copy_within(start..end, write);
+                columns.row_idx.copy_within(start..end, write);
+                columns.values.copy_within(start..end, write);
             }
             write += end - start;
         } else {
             if major_axis == MajorAxis::Cells && !rows.is_sorted() {
-                let values = &mut matrix.values[start..end];
+                let values = &mut columns.values[start..end];
                 scratch.clear();
                 scratch.extend(rows.iter().copied().zip(values.iter().copied()));
                 scratch.sort_by_key(|&(row, _)| row);
@@ -462,18 +469,18 @@ fn canonicalize_columns(
 
             let mut read = start;
             while read < end {
-                let gene = matrix.row_idx[read];
+                let gene = columns.row_idx[read];
                 let first = read;
-                let mut value = matrix.values[read];
+                let mut value = columns.values[read];
                 read += 1;
-                while read < end && matrix.row_idx[read] == gene {
-                    value += matrix.values[read];
+                while read < end && columns.row_idx[read] == gene {
+                    value += columns.values[read];
                     read += 1;
                 }
                 report.merged_duplicates += read - first - 1;
                 if !value.is_finite() {
                     value = recover_non_finite_sum(
-                        matrix.values[first..read].iter().copied(),
+                        columns.values[first..read].iter().copied(),
                         cell,
                         gene,
                         strict,
@@ -481,16 +488,16 @@ fn canonicalize_columns(
                     )?;
                 }
                 if value != 0.0 {
-                    matrix.row_idx[write] = gene;
-                    matrix.values[write] = value;
+                    columns.row_idx[write] = gene;
+                    columns.values[write] = value;
                     write += 1;
                 }
             }
         }
         start = end;
     }
-    matrix.col_ptr[matrix.n_cells] = write as u64;
-    matrix.row_idx.truncate(write);
-    matrix.values.truncate(write);
+    columns.col_ptr[n_cells] = write as u64;
+    columns.row_idx.truncate(write);
+    columns.values.truncate(write);
     Ok(())
 }

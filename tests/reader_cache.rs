@@ -22,7 +22,7 @@ fn metadata_refreshes_after_an_in_place_edit_and_a_full_read() {
 
     write(&path, "gene\tC3\nG5\t100\n");
     let data = reader.read_all().unwrap();
-    assert_eq!(data.matrix.values, [100.0]);
+    assert_eq!(data.matrix.values(), [100.0]);
     let metadata = reader.read_metadata().unwrap();
     assert_eq!(metadata.barcodes, ["C3"]);
     assert_eq!(metadata.stats.total_counts, 100.0);
@@ -39,7 +39,7 @@ fn metadata_is_invalidated_on_removal_and_recovers_on_recreation() {
     assert!(reader.read_matrix().is_err());
 
     write(&path, "gene\tC1\nG1\t10\n");
-    assert_eq!(reader.read_matrix().unwrap().values, [10.0]);
+    assert_eq!(reader.read_matrix().unwrap().values(), [10.0]);
     assert_eq!(reader.read_metadata().unwrap().stats.total_counts, 10.0);
 }
 
@@ -92,7 +92,7 @@ fn mtx_cache_tracks_sidecar_selection_and_contents() {
         &features,
         "A\tA\tAntibody Capture\nBBB\tB\tGene Expression\n",
     );
-    assert_eq!(reader.read_matrix().unwrap().values, [7.0]);
+    assert_eq!(reader.read_matrix().unwrap().values(), [7.0]);
     let metadata = reader.read_metadata().unwrap();
     assert_eq!(metadata.gene_ids, ["BBB"]);
     assert_eq!(metadata.stats.total_counts, 7.0);

@@ -4,27 +4,85 @@
 //! `kira-shared-sc-cache` layout. Cast to `usize` for `sprs::CsMat`.
 //!
 //! Canonical form: within every column the row indices are strictly
-//! increasing (sorted, no duplicate coordinates) and no explicit zeros are
-//! stored. Each reader produces this form, and [`SoaCscMatrix::validate`]
-//! checks the invariants.
+//! increasing (sorted, no duplicate coordinates) and stored values are
+//! finite and nonzero.
 
 use crate::error::{ErrorCode, ScioError, ScioResult};
 
+/// Canonical CSC storage with one column per cell and one row per gene.
+///
+/// The arrays are shared as immutable slices. To import owned arrays, use
+/// [`Self::try_from_csc`].
+///
+/// ```compile_fail,E0616
+/// use kira_scio::SoaCscMatrix;
+///
+/// let mut matrix = SoaCscMatrix::try_from_csc(1, 1, vec![0, 1], vec![0], vec![2.0]).unwrap();
+/// matrix.col_ptr[0] = 1;
+/// ```
 #[derive(Debug, Clone)]
 pub struct SoaCscMatrix {
-    pub n_cells: usize,
-    pub n_genes: usize,
-    pub col_ptr: Vec<u64>,
-    pub row_idx: Vec<u32>,
-    pub values: Vec<f32>,
+    n_cells: usize,
+    n_genes: usize,
+    col_ptr: Vec<u64>,
+    row_idx: Vec<u32>,
+    values: Vec<f32>,
 }
 
 impl SoaCscMatrix {
-    /// Structural validation of the CSC layout and the canonical-form
-    /// invariants (monotonic `col_ptr`, strictly increasing rows per column,
-    /// in-range row indices).
+    /// Imports owned CSC arrays without copying or changing their contents.
+    ///
+    /// The offsets must start at zero, be nondecreasing, and contain exactly
+    /// one entry per cell plus a final offset equal to the number of values.
+    /// Row indices must be in range and strictly increasing in each column.
+    /// Every row index must have one finite, nonzero value.
+    pub fn try_from_csc(
+        n_cells: usize,
+        n_genes: usize,
+        col_ptr: Vec<u64>,
+        row_idx: Vec<u32>,
+        values: Vec<f32>,
+    ) -> ScioResult<Self> {
+        let matrix = Self {
+            n_cells,
+            n_genes,
+            col_ptr,
+            row_idx,
+            values,
+        };
+        matrix.validate()?;
+        Ok(matrix)
+    }
+
+    /// Number of cell columns, including empty columns.
+    pub fn n_cells(&self) -> usize {
+        self.n_cells
+    }
+
+    /// Number of gene rows, including empty rows.
+    pub fn n_genes(&self) -> usize {
+        self.n_genes
+    }
+
+    /// Offsets into the row and value arrays, including one final offset.
+    pub fn col_ptr(&self) -> &[u64] {
+        &self.col_ptr
+    }
+
+    /// Zero-based gene indices in CSC storage order.
+    pub fn row_idx(&self) -> &[u32] {
+        &self.row_idx
+    }
+
+    /// Stored values in the same order as the row indices.
+    pub fn values(&self) -> &[f32] {
+        &self.values
+    }
+
+    /// Checks the dimensions, column offsets, row ordering and stored values.
     pub fn validate(&self) -> ScioResult<()> {
-        if Some(self.col_ptr.len()) != self.n_cells.checked_add(1) {
+        Self::check_dims(self.n_cells, self.n_genes)?;
+        if self.col_ptr.len() != self.n_cells + 1 {
             return Err(ScioError::new(
                 ErrorCode::ValidationError,
                 "col_ptr length must be n_cells + 1",
@@ -42,9 +100,7 @@ impl SoaCscMatrix {
                 "col_ptr must start at 0",
             ));
         }
-        if let Some(&last) = self.col_ptr.last()
-            && usize::try_from(last).ok() != Some(self.row_idx.len())
-        {
+        if usize::try_from(self.col_ptr[self.n_cells]).ok() != Some(self.row_idx.len()) {
             return Err(ScioError::new(
                 ErrorCode::ValidationError,
                 "col_ptr tail does not match nnz",
@@ -151,6 +207,22 @@ impl SoaCscMatrix {
         n_genes: usize,
         triplets: Vec<(u32, u32, f32)>,
     ) -> ScioResult<(Self, usize)> {
+        let mut report = IngestReport::default();
+        let matrix = Self::from_triplets(n_cells, n_genes, triplets, true, &mut report)?;
+        Ok((matrix, report.merged_duplicates))
+    }
+
+    /// Builds a canonical CSC matrix from `(col, row, value)` triplets.
+    ///
+    /// Duplicate coordinates are summed (Matrix Market / SciPy convention) and
+    /// entries whose value is exactly zero after merging are dropped.
+    pub(crate) fn from_triplets(
+        n_cells: usize,
+        n_genes: usize,
+        mut triplets: Vec<(u32, u32, f32)>,
+        strict: bool,
+        report: &mut IngestReport,
+    ) -> ScioResult<Self> {
         Self::check_dims(n_cells, n_genes)?;
         if let Some((c, g, _)) = triplets
             .iter()
@@ -161,24 +233,6 @@ impl SoaCscMatrix {
                 format!("triplet ({c}, {g}) is outside the {n_cells}x{n_genes} shape"),
             ));
         }
-        let mut report = IngestReport::default();
-        let matrix = Self::from_triplets(n_cells, n_genes, triplets, true, &mut report)?;
-        Ok((matrix, report.merged_duplicates))
-    }
-
-    /// Builds a canonical CSC matrix from `(col, row, value)` triplets.
-    ///
-    /// Duplicate coordinates are summed (Matrix Market / SciPy convention) and
-    /// entries whose value is exactly zero after merging are dropped. Callers
-    /// must ensure `col < n_cells` and `row < n_genes`; the public
-    /// [`Self::try_from_triplets`] checks this.
-    pub(crate) fn from_triplets(
-        n_cells: usize,
-        n_genes: usize,
-        mut triplets: Vec<(u32, u32, f32)>,
-        strict: bool,
-        report: &mut IngestReport,
-    ) -> ScioResult<Self> {
         // Cell Ranger and SciPy write entries column-major already; skip the
         // sort when the input is in order. Otherwise a stable sort keeps
         // file order for equal coordinates, so summing duplicates is
@@ -789,7 +843,7 @@ mod tests {
     #[test]
     fn check_dims_rejects_u32_overflow() {
         SoaCscMatrix::check_dims(10, 10).unwrap();
-        assert!(SoaCscMatrix::check_dims(u32::MAX as usize + 1, 1).is_err());
+        assert!(SoaCscMatrix::check_dims(usize::MAX, 1).is_err());
     }
 
     #[test]

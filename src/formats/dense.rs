@@ -261,7 +261,6 @@ fn parse_dense(path: &Path, strict: bool, limits: ReadLimits) -> ScioResult<Pars
         &mut report,
     )
     .map_err(|e| e.with_path(path))?;
-    matrix.validate()?;
     crate::formats::mtx10x::log_report(path, &report);
 
     Ok(ParsedDense {
