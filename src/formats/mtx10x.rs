@@ -6,12 +6,11 @@ use std::path::{Path, PathBuf};
 use rustc_hash::FxHashSet;
 use tracing::warn;
 
-use super::checked_feature_types;
+use super::{checked_feature_types, metadata_with_stats};
 use crate::error::{ErrorCode, ScioError, ScioResult};
 use crate::limits::{ReadLimits, check_limit};
 use crate::model::{
-    CountMismatch, IngestReport, InputMetadata, MatrixKind, MatrixStats, Provenance, ShapeProbe,
-    SoaCscMatrix,
+    CountMismatch, IngestReport, InputMetadata, MatrixKind, Provenance, ShapeProbe, SoaCscMatrix,
 };
 use crate::normalize::{normalize_barcode, normalize_gene_id, normalize_gene_symbol, strip_bom};
 use crate::text_input::TextInput;
@@ -45,22 +44,20 @@ pub fn contains_mtx_dataset(path: &Path) -> ScioResult<bool> {
 }
 
 pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
-    let (metadata, _) = read_mtx(path, strict, ReadLimits::default())?;
-    Ok(metadata)
+    read_mtx(&discover(path)?, strict, ReadLimits::default()).map(metadata_with_stats)
 }
 
 pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
-    let (_, matrix) = read_mtx(path, strict, ReadLimits::default())?;
+    let (_, matrix) = read_mtx(&discover(path)?, strict, ReadLimits::default())?;
     Ok(matrix)
 }
 
 /// Single-pass entry point used by [`Reader::read_all`].
 pub(crate) fn read_mtx(
-    path: &Path,
+    ds: &MtxDatasetPaths,
     strict: bool,
     limits: ReadLimits,
 ) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
-    let ds = discover(path)?;
     let mut parsed = parse_matrix_market(&ds.matrix, strict, limits)?;
     let mut report = std::mem::take(&mut parsed.report);
 
@@ -135,7 +132,6 @@ pub(crate) fn read_mtx(
     )
     .map_err(|e| e.with_path(&ds.matrix))?;
     matrix.validate()?;
-    let stats = MatrixStats::from_matrix(&matrix);
     log_report(&ds.matrix, &report);
 
     let metadata = InputMetadata {
@@ -145,7 +141,7 @@ pub(crate) fn read_mtx(
         gene_ids,
         gene_symbols,
         barcodes,
-        stats,
+        stats: Default::default(),
         feature_types,
         marginals: Default::default(),
         report,
@@ -160,7 +156,7 @@ pub(crate) fn read_mtx(
             .to_string(),
             dataset_prefix: ds.prefix.clone(),
             matrix_kind: MatrixKind::from_path(&ds.matrix),
-            source_path: ds.matrix,
+            source_path: ds.matrix.clone(),
             matrix_source: None,
         },
     };

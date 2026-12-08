@@ -568,3 +568,31 @@ fn h5ad_raw_symbol_mismatch_is_isolated_to_the_selected_matrix() {
     );
     assert_eq!(data.matrix.values, [5.0, 1.0, 3.0]);
 }
+
+#[test]
+fn metadata_observes_changes_to_external_hdf5_data() {
+    let dir = common::temp_dir("h5ad_external_cache");
+    let path = dir.join("input.h5ad");
+    let donor = dir.join("donor.h5ad");
+    std::fs::copy(fixture("csr"), &path).unwrap();
+    std::fs::copy(fixture("csr"), &donor).unwrap();
+    {
+        let file = hdf5::File::open_rw(&path).unwrap();
+        file.unlink("X").unwrap();
+        file.link_external(donor.to_str().unwrap(), "/X", "X")
+            .unwrap();
+    }
+    let reader = Reader::new(&path);
+    assert_eq!(reader.read_metadata().unwrap().stats.total_counts, 9.0);
+    {
+        let file = hdf5::File::open_rw(&donor).unwrap();
+        file.dataset("X/data")
+            .unwrap()
+            .write_raw(&[10.0_f32, 1.0, 3.0])
+            .unwrap();
+    }
+    assert_eq!(reader.read_matrix().unwrap().values, [10.0, 1.0, 3.0]);
+    let metadata = reader.read_metadata().unwrap();
+    assert_eq!(metadata.stats.total_counts, 14.0);
+    assert_eq!(metadata.marginals.cell_total_counts, [11.0, 3.0]);
+}

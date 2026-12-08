@@ -6,6 +6,7 @@ pub mod cli;
 pub mod detect;
 pub mod error;
 pub mod formats;
+mod input_source;
 mod limits;
 pub mod model;
 pub mod normalize;

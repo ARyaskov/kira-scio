@@ -1,8 +1,5 @@
 //! `Reader::read_shape` must agree with `read_all` for every format,
-//! including transposed MTX and feature filtering, and `read_metadata`
-//! is served from the cache after a full parse.
-
-use std::fs;
+//! including transposed MTX and feature filtering.
 
 use kira_scio::{FeatureTypeFilter, Reader, ReaderOptions};
 
@@ -82,21 +79,4 @@ fn dense_shapes_for_both_orientations() {
     let r = Reader::new(&unlabeled);
     assert_eq!(r.read_shape().unwrap(), (2, 1));
     assert_shape_matches(&r);
-}
-
-#[test]
-fn read_metadata_is_served_from_cache_after_a_full_parse() {
-    let d = temp_dir("cache");
-    let p = d.join("m.tsv");
-    write(&p, "gene\tC1\nG1\t1\n");
-    let r = Reader::new(&p);
-    let first = r.read_metadata().unwrap();
-    fs::remove_file(&p).unwrap();
-    let second = r.read_metadata().unwrap();
-    assert_eq!(first.gene_ids, second.gene_ids);
-    assert_eq!(first.stats.nnz, second.stats.nnz);
-    // The matrix is never cached, so it needs the file again.
-    assert!(r.read_matrix().is_err());
-    // A clone starts with an empty cache.
-    assert!(r.clone().read_metadata().is_err());
 }

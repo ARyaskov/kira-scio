@@ -12,6 +12,7 @@
 
 use std::path::Path;
 
+use super::metadata_with_stats;
 use crate::error::ScioResult;
 #[cfg(not(feature = "tenx-h5"))]
 use crate::error::{ErrorCode, ScioError};
@@ -21,8 +22,7 @@ use crate::model::ShapeProbe;
 use crate::model::{InputMetadata, SoaCscMatrix};
 
 pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
-    let (md, _) = read_all(path, strict, ReadLimits::default())?;
-    Ok(md)
+    read_all(path, strict, ReadLimits::default()).map(metadata_with_stats)
 }
 
 pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
@@ -74,7 +74,7 @@ mod imp {
     };
     use crate::formats::mtx10x::{fix_length, log_report};
     use crate::model::{
-        IngestReport, InputMetadata, MatrixKind, MatrixStats, Provenance, ShapeProbe, SoaCscMatrix,
+        IngestReport, InputMetadata, MatrixKind, Provenance, ShapeProbe, SoaCscMatrix,
     };
     use crate::normalize::{
         normalize_barcode, normalize_gene_id, normalize_gene_symbol, synth_barcode,
@@ -252,7 +252,6 @@ mod imp {
             &mut report,
             limits,
         )?;
-        let stats = MatrixStats::from_matrix(&matrix);
         log_report(path, &report);
 
         let metadata = InputMetadata {
@@ -262,7 +261,7 @@ mod imp {
             gene_ids,
             gene_symbols,
             barcodes,
-            stats,
+            stats: Default::default(),
             feature_types,
             marginals: Default::default(),
             report,

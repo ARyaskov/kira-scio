@@ -10,7 +10,7 @@ pub mod tenx_h5;
 use std::path::Path;
 
 use crate::error::{ErrorCode, ScioError, ScioResult};
-use crate::model::IngestReport;
+use crate::model::{IngestReport, InputMetadata, MatrixStats, SoaCscMatrix};
 
 /// An absent column is normal. A declared column must classify every row
 /// before it can be used to select features.
@@ -51,4 +51,10 @@ fn checked_feature_types(
             Ok(None)
         }
     }
+}
+
+/// Direct format metadata readers expose whole-matrix statistics.
+fn metadata_with_stats((mut metadata, matrix): (InputMetadata, SoaCscMatrix)) -> InputMetadata {
+    metadata.stats = MatrixStats::from_matrix(&matrix);
+    metadata
 }

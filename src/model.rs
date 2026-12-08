@@ -280,6 +280,8 @@ pub struct MatrixStats {
 
 impl MatrixStats {
     pub fn from_matrix(matrix: &SoaCscMatrix) -> Self {
+        #[cfg(test)]
+        qc_calls::STATS.with(|calls| calls.set(calls.get() + 1));
         let nnz = matrix.values.len();
         let mut total = 0f64;
         let mut min = f32::MAX;
@@ -333,6 +335,8 @@ pub struct Marginals {
 
 impl Marginals {
     pub fn from_matrix(matrix: &SoaCscMatrix) -> Self {
+        #[cfg(test)]
+        qc_calls::MARGINALS.with(|calls| calls.set(calls.get() + 1));
         let n_cells = matrix.n_cells;
         let mut cell_total_counts = Vec::with_capacity(n_cells);
         let mut cell_n_features = Vec::with_capacity(n_cells);
@@ -607,6 +611,20 @@ pub(crate) struct ShapeProbe {
 pub struct CanonicalData {
     pub metadata: InputMetadata,
     pub matrix: SoaCscMatrix,
+}
+
+#[cfg(test)]
+pub(crate) mod qc_calls {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(crate) static STATS: Cell<usize> = const { Cell::new(0) };
+        pub(crate) static MARGINALS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn counts() -> (usize, usize) {
+        (STATS.with(Cell::get), MARGINALS.with(Cell::get))
+    }
 }
 
 #[cfg(test)]

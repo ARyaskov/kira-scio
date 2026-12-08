@@ -17,8 +17,8 @@
   - deterministic ordering
 - Unified API:
   - `read_shape()` — `(n_cells, n_genes)` from headers and label files, no entries parsed
-  - `read_metadata()` — labels, statistics, marginals, report, provenance (cached after a full parse)
-  - `read_matrix()`
+  - `read_metadata()` returns labels, statistics, marginals, the ingest report, and provenance
+  - `read_matrix()` reads the validated, filtered matrix without computing statistics or marginals
   - `read_all()`
 - Strict error taxonomy with stable error codes.
 - Zero biology in this crate.
@@ -29,9 +29,6 @@
 use kira_scio::Reader;
 
 let reader = Reader::new("/path/to/input");
-let (n_cells, n_genes) = reader.read_shape()?;
-let metadata = reader.read_metadata()?;
-let matrix = reader.read_matrix()?;
 let all = reader.read_all()?;
 
 // What the reader had to tolerate or repair.
@@ -43,6 +40,16 @@ assert!(all.metadata.stats.is_integer, "not raw counts");
 let library_size = &all.metadata.marginals.cell_total_counts;
 let genes_detected = &all.metadata.marginals.cell_n_features;
 ```
+
+Use `read_all()` when you need both the matrix and metadata from one parse.
+Use `read_matrix()` when you only need the matrix.
+
+For text input, `read_metadata()` reuses cached statistics and labels only
+while the resolved matrix and label files have matching filesystem metadata.
+Changes to the choice of files in a dataset directory also invalidate reuse.
+HDF5 metadata reads parse the input each time because HDF5 may reference data
+in external files. The cache is never populated by `read_matrix()`. Update
+source files between reads to obtain a consistent dataset snapshot.
 
 ## Options
 

@@ -5,40 +5,15 @@
 
 use std::path::Path;
 
+use super::metadata_with_stats;
 use crate::error::{ErrorCode, ScioError, ScioResult};
 use crate::limits::ReadLimits;
-use crate::model::{
-    IngestReport, InputMetadata, MatrixKind, MatrixStats, Provenance, ShapeProbe, SoaCscMatrix,
-};
+use crate::model::{IngestReport, InputMetadata, MatrixKind, Provenance, ShapeProbe, SoaCscMatrix};
 use crate::normalize::{normalize_barcode, normalize_gene_id, normalize_gene_symbol, strip_bom};
 use crate::text_input::TextInput;
 
 pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
-    let parsed = parse_dense(path, strict, ReadLimits::default())?;
-    Ok(InputMetadata {
-        format: "dense_tsv_csv".to_string(),
-        n_cells: parsed.barcodes.len(),
-        n_genes: parsed.gene_ids.len(),
-        gene_ids: parsed.gene_ids,
-        gene_symbols: parsed.gene_symbols,
-        barcodes: parsed.barcodes,
-        stats: parsed.stats,
-        feature_types: None,
-        marginals: Default::default(),
-        report: parsed.report,
-        provenance: Provenance {
-            source_path: path.to_path_buf(),
-            dialect: if parsed.cell_major {
-                "dense-cell-major"
-            } else {
-                "dense-gene-major"
-            }
-            .to_string(),
-            dataset_prefix: None,
-            matrix_kind: MatrixKind::from_path(path),
-            matrix_source: None,
-        },
-    })
+    parse_dense_full(path, strict, ReadLimits::default()).map(metadata_with_stats)
 }
 
 pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
@@ -59,7 +34,7 @@ pub(crate) fn parse_dense_full(
         gene_ids: parsed.gene_ids,
         gene_symbols: parsed.gene_symbols,
         barcodes: parsed.barcodes,
-        stats: parsed.stats,
+        stats: Default::default(),
         feature_types: None,
         marginals: Default::default(),
         report: parsed.report,
@@ -131,7 +106,6 @@ struct ParsedDense {
     gene_symbols: Vec<String>,
     barcodes: Vec<String>,
     matrix: SoaCscMatrix,
-    stats: MatrixStats,
     report: IngestReport,
     cell_major: bool,
 }
@@ -288,7 +262,6 @@ fn parse_dense(path: &Path, strict: bool, limits: ReadLimits) -> ScioResult<Pars
     )
     .map_err(|e| e.with_path(path))?;
     matrix.validate()?;
-    let stats = MatrixStats::from_matrix(&matrix);
     crate::formats::mtx10x::log_report(path, &report);
 
     Ok(ParsedDense {
@@ -296,7 +269,6 @@ fn parse_dense(path: &Path, strict: bool, limits: ReadLimits) -> ScioResult<Pars
         gene_symbols,
         barcodes,
         matrix,
-        stats,
         report,
         cell_major,
     })

@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use crate::detect::{DetectedFormat, detect_with_limits};
 use crate::error::{ErrorCode, ScioError, ScioResult};
+use crate::input_source::{InputSource, SourceVersion};
 use crate::limits::ReadLimits;
 use crate::model::{CanonicalData, InputMetadata, Marginals, MatrixStats, SoaCscMatrix};
 use crate::normalize::{make_labels_unique, strip_ensembl_version};
@@ -86,10 +87,8 @@ pub struct Reader {
     input: PathBuf,
     options: ReaderOptions,
     limits: ReadLimits,
-    detected: OnceLock<DetectedFormat>,
-    /// Metadata of the last full parse; serves later `read_metadata` calls
-    /// without touching the input again. The matrix is never cached.
-    metadata: OnceLock<InputMetadata>,
+    /// Metadata from one stable version of the selected source files.
+    metadata: Mutex<Option<(SourceVersion, InputMetadata)>>,
 }
 
 impl Clone for Reader {
@@ -98,24 +97,20 @@ impl Clone for Reader {
             input: self.input.clone(),
             options: self.options.clone(),
             limits: self.limits,
-            detected: OnceLock::new(),
-            metadata: OnceLock::new(),
+            metadata: Mutex::new(None),
         }
     }
 }
 
 impl Reader {
     pub fn new(input: impl AsRef<Path>) -> Self {
-        Self {
-            input: input.as_ref().to_path_buf(),
-            options: ReaderOptions {
+        Self::with_options(
+            input,
+            ReaderOptions {
                 strict: true,
                 ..ReaderOptions::default()
             },
-            limits: ReadLimits::default(),
-            detected: OnceLock::new(),
-            metadata: OnceLock::new(),
-        }
+        )
     }
 
     pub fn with_options(input: impl AsRef<Path>, options: ReaderOptions) -> Self {
@@ -123,16 +118,14 @@ impl Reader {
             input: input.as_ref().to_path_buf(),
             options,
             limits: ReadLimits::default(),
-            detected: OnceLock::new(),
-            metadata: OnceLock::new(),
+            metadata: Mutex::new(None),
         }
     }
 
     /// Sets the input resource limits and discards any cached reads.
     pub fn with_limits(mut self, limits: ReadLimits) -> Self {
         self.limits = limits;
-        self.detected = OnceLock::new();
-        self.metadata = OnceLock::new();
+        self.metadata = Mutex::new(None);
         self
     }
 
@@ -170,62 +163,98 @@ impl Reader {
     }
 
     pub fn detected_format(&self) -> ScioResult<DetectedFormat> {
-        if let Some(fmt) = self.options.force_format {
-            return Ok(fmt);
+        match self.options.force_format {
+            Some(format) => Ok(format),
+            None => detect_with_limits(&self.input, self.limits),
         }
-        if let Some(fmt) = self.detected.get() {
-            return Ok(*fmt);
-        }
-        let fmt = detect_with_limits(&self.input, self.limits)?;
-        let _ = self.detected.set(fmt);
-        Ok(fmt)
     }
 
+    /// Reads metadata and QC, reusing a text input's cached result while the
+    /// selected matrix and label files retain the same filesystem metadata.
     pub fn read_metadata(&self) -> ScioResult<InputMetadata> {
-        if let Some(cached) = self.metadata.get() {
-            return Ok(cached.clone());
+        let source = self.resolve_source()?;
+        let version = source.metadata_version();
+        if let Some(version) = &version
+            && let Ok(cache) = self.metadata.lock()
+            && let Some((cached_version, metadata)) = cache.as_ref()
+            && cached_version == version
+        {
+            return Ok(metadata.clone());
         }
-        Ok(self.load()?.0)
+        Ok(self.load_with_metadata(&source, version)?.metadata)
     }
 
+    /// Reads and validates the filtered matrix without calculating statistics
+    /// or QC marginals.
     pub fn read_matrix(&self) -> ScioResult<SoaCscMatrix> {
-        Ok(self.load()?.1)
+        let source = self.resolve_source()?;
+        Ok(self.load(&source)?.1)
     }
 
     pub fn read_all(&self) -> ScioResult<CanonicalData> {
-        let (metadata, matrix) = self.load()?;
+        let source = self.resolve_source()?;
+        let version = source.metadata_version();
+        self.load_with_metadata(&source, version)
+    }
+
+    fn resolve_source(&self) -> ScioResult<InputSource> {
+        InputSource::resolve(&self.input, self.detected_format()?)
+    }
+
+    fn load_with_metadata(
+        &self,
+        source: &InputSource,
+        version: Option<SourceVersion>,
+    ) -> ScioResult<CanonicalData> {
+        let (mut metadata, matrix) = self.load(source)?;
+        metadata.stats = MatrixStats::from_matrix(&matrix);
+        metadata.marginals = Marginals::from_matrix(&matrix);
+        self.remember_metadata(source, version, &metadata);
         Ok(CanonicalData { metadata, matrix })
     }
 
-    /// Single parse of the input followed by the format-independent
-    /// post-processing (feature-type filtering, marginals). Every public
-    /// reader goes through here so labels, matrix and statistics always
-    /// agree.
-    fn load(&self) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
+    fn remember_metadata(
+        &self,
+        source: &InputSource,
+        version: Option<SourceVersion>,
+        metadata: &InputMetadata,
+    ) {
+        // Never cache a parse if a selected file changed during the read.
+        // Every lookup resolves the source again, including directory inputs.
+        if let Some(version) = version
+            && source.metadata_version().as_ref() == Some(&version)
+            && let Ok(mut cache) = self.metadata.lock()
+        {
+            *cache = Some((version, metadata.clone()));
+        }
+    }
+
+    /// Common parse and filtering path, including validation and diagnostics.
+    fn load(&self, source: &InputSource) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
         let strict = self.options.strict;
-        let (mut metadata, mut matrix) = match self.detected_format()? {
-            DetectedFormat::Mtx10x => {
-                crate::formats::mtx10x::read_mtx(&self.input, strict, self.limits)?
+        let (mut metadata, mut matrix) = match source {
+            InputSource::Mtx(dataset) => {
+                crate::formats::mtx10x::read_mtx(dataset, strict, self.limits)?
             }
-            DetectedFormat::BdRhapsodyWta => {
-                crate::formats::bd_rhapsody::read_all(&self.input, strict, self.limits)?
+            InputSource::Bd(path) => {
+                crate::formats::bd_rhapsody::read_resolved(path, strict, self.limits)?
             }
-            DetectedFormat::DenseTsvCsv => {
-                crate::formats::dense::parse_dense_full(&self.input, strict, self.limits)?
+            InputSource::Dense(path) => {
+                crate::formats::dense::parse_dense_full(path, strict, self.limits)?
             }
-            DetectedFormat::H5ad => crate::formats::h5ad::read_all(
-                &self.input,
+            InputSource::H5ad(path) => crate::formats::h5ad::read_all(
+                path,
                 strict,
                 &self.options.h5ad_source,
                 self.limits,
             )?,
-            DetectedFormat::TenxH5 => {
-                crate::formats::tenx_h5::read_all(&self.input, strict, self.limits)?
+            InputSource::TenxH5(path) => {
+                crate::formats::tenx_h5::read_all(path, strict, self.limits)?
             }
-            DetectedFormat::Loom => {
+            InputSource::Loom(path) => {
                 // Stub backend; surfaces FeatureDisabled.
-                let m = crate::formats::loom::read_metadata(&self.input, strict)?;
-                let mx = crate::formats::loom::read_matrix(&self.input, strict)?;
+                let m = crate::formats::loom::read_metadata(path, strict)?;
+                let mx = crate::formats::loom::read_matrix(path, strict)?;
                 (m, mx)
             }
         };
@@ -241,8 +270,6 @@ impl Reader {
         }
         self.apply_feature_filter(&mut metadata, &mut matrix)?;
         self.finalize_labels(&mut metadata);
-        metadata.marginals = Marginals::from_matrix(&matrix);
-        let _ = self.metadata.set(metadata.clone());
         Ok((metadata, matrix))
     }
 
@@ -318,7 +345,6 @@ impl Reader {
         metadata.gene_symbols = filter(&metadata.gene_symbols);
         metadata.feature_types = Some(filter(types));
         metadata.n_genes = matrix.n_genes;
-        metadata.stats = MatrixStats::from_matrix(matrix);
         metadata.report.excluded_features = excluded;
         Ok(())
     }
@@ -334,4 +360,72 @@ fn duplicates(labels: &[String]) -> Vec<String> {
         .filter(|l| !seen.insert(l.as_str()))
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_support;
+
+#[cfg(test)]
+mod tests {
+    use super::{FeatureTypeFilter, Reader, ReaderOptions, test_support::temp_dir};
+    use crate::model::qc_calls;
+
+    #[test]
+    fn matrix_only_skips_qc_and_metadata_reads_reuse_the_filtered_qc() {
+        let dir = temp_dir("reader_qc");
+        dir.file(
+            "matrix.mtx",
+            "%%MatrixMarket matrix coordinate integer general\n2 1 2\n1 1 2\n2 1 7\n",
+        );
+        dir.file(
+            "features.tsv",
+            "G1\tG1\tGene Expression\nG2\tG2\tAntibody Capture\n",
+        );
+        let reader = Reader::with_options(
+            &dir,
+            ReaderOptions {
+                strict: true,
+                feature_types: FeatureTypeFilter::GeneExpression,
+                ..ReaderOptions::default()
+            },
+        );
+        assert_eq!(reader.read_matrix().unwrap().values, [2.0]);
+        assert_eq!(qc_calls::counts(), (0, 0));
+
+        let data = reader.read_all().unwrap();
+        assert_eq!(data.metadata.stats.total_counts, 2.0);
+        assert_eq!(data.metadata.marginals.cell_total_counts, [2.0]);
+        assert_eq!(qc_calls::counts(), (1, 1));
+
+        let metadata = reader.read_metadata().unwrap();
+        assert_eq!(metadata.stats.total_counts, 2.0);
+        assert_eq!(metadata.marginals.cell_top_fraction, [1.0]);
+        assert_eq!(qc_calls::counts(), (1, 1));
+
+        assert_eq!(reader.read_matrix().unwrap().values, [2.0]);
+        assert_eq!(qc_calls::counts(), (1, 1));
+    }
+
+    #[test]
+    fn a_read_that_finishes_after_an_edit_cannot_replace_fresh_metadata() {
+        let dir = temp_dir("reader_cache_refill");
+        let path = dir.file("matrix.tsv", "gene\tC1\nG1\t1\n");
+        let reader = Reader::new(&path);
+        let old_source = reader.resolve_source().unwrap();
+        let old_version = old_source.metadata_version();
+        let old_metadata = reader
+            .load_with_metadata(&old_source, None)
+            .unwrap()
+            .metadata;
+        assert_eq!(old_metadata.stats.total_counts, 1.0);
+
+        super::test_support::write(&path, "gene\tC1\nG1\t12\n");
+        assert_eq!(reader.read_metadata().unwrap().stats.total_counts, 12.0);
+        let calls_before = qc_calls::counts();
+
+        reader.remember_metadata(&old_source, old_version, &old_metadata);
+        assert_eq!(reader.read_metadata().unwrap().stats.total_counts, 12.0);
+        assert_eq!(qc_calls::counts(), calls_before);
+    }
 }

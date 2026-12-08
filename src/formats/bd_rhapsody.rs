@@ -121,14 +121,13 @@ pub(crate) fn read_shape(path: &Path, limits: ReadLimits) -> ScioResult<ShapePro
     crate::formats::dense::read_shape(&resolve_bd_input_path(path)?, limits)
 }
 
-pub(crate) fn read_all(
+pub(crate) fn read_resolved(
     path: &Path,
     strict: bool,
     limits: ReadLimits,
 ) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
-    let resolved = resolve_bd_input_path(path)?;
-    let (mut md, mx) = crate::formats::dense::parse_dense_full(&resolved, strict, limits)?;
-    brand(&mut md, &resolved);
+    let (mut md, mx) = crate::formats::dense::parse_dense_full(path, strict, limits)?;
+    brand(&mut md, path);
     Ok((md, mx))
 }
 
