@@ -5,10 +5,13 @@
 
 use std::path::Path;
 
+#[cfg(feature = "h5ad")]
+use hdf5::Location;
 use hdf5::types::{FixedAscii, FixedUnicode, TypeDescriptor, VarLenAscii, VarLenUnicode};
-use hdf5::{Dataset, Group, Location};
+use hdf5::{Dataset, Group};
 
 use crate::error::{ErrorCode, ScioError, ScioResult};
+use crate::limits::{ReadLimits, check_limit, limit_error};
 use crate::model::{IngestReport, SoaCscMatrix};
 
 pub(crate) fn parse_err(msg: impl Into<String>, source: &Path) -> ScioError {
@@ -19,9 +22,94 @@ pub(crate) fn hdf5_err(e: hdf5::Error, source: &Path) -> ScioError {
     parse_err(e.to_string(), source)
 }
 
+pub(crate) fn matrix_dimensions(
+    shape: &[i64],
+    cells_first: bool,
+    limits: ReadLimits,
+    source: &Path,
+) -> ScioResult<(usize, usize)> {
+    let [a, b] = *shape else {
+        return Err(parse_err(
+            "matrix shape must contain two dimensions",
+            source,
+        ));
+    };
+    if a < 0 || b < 0 {
+        return Err(parse_err("matrix dimensions must be nonnegative", source));
+    }
+    let convert = |dim| {
+        usize::try_from(dim).map_err(|_| limit_error("matrix axis length", usize::MAX, source))
+    };
+    let (a, b) = (convert(a)?, convert(b)?);
+    let (cells, genes) = if cells_first { (a, b) } else { (b, a) };
+    limits.check_shape(cells, genes, source)?;
+    Ok((cells, genes))
+}
+
+pub(crate) fn vector_len(ds: &Dataset, source: &Path) -> ScioResult<usize> {
+    let shape = ds.space().map_err(|e| hdf5_err(e, source))?.shape();
+    match shape.as_slice() {
+        [len] => Ok(*len),
+        _ => Err(parse_err(
+            format!("{} must be one-dimensional", ds.name()),
+            source,
+        )),
+    }
+}
+
+pub(crate) fn check_read_buffer(
+    count: usize,
+    item_bytes: usize,
+    limits: ReadLimits,
+    source: &Path,
+) -> ScioResult<()> {
+    let max = limits.max_hdf5_dataset_bytes.min(isize::MAX as usize);
+    if count.checked_mul(item_bytes).is_none_or(|n| n > max) {
+        return Err(limit_error("HDF5 read buffer size", max, source));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_label_vector<T: hdf5::H5Type>(
+    ds: &Dataset,
+    source: &Path,
+    limits: ReadLimits,
+) -> ScioResult<Vec<T>> {
+    let len = vector_len(ds, source)?;
+    check_limit(len, limits.max_axis_len, "HDF5 label vector length", source)?;
+    check_read_buffer(len, size_of::<T>(), limits, source)?;
+    ds.read_raw().map_err(|e| hdf5_err(e, source))
+}
+
 /// Reads a string dataset regardless of whether it is stored as
 /// variable-length or fixed-length, ASCII or UTF-8.
-pub(crate) fn read_string_dataset(ds: &Dataset, source: &Path) -> ScioResult<Vec<String>> {
+pub(crate) fn read_string_dataset(
+    ds: &Dataset,
+    source: &Path,
+    limits: ReadLimits,
+) -> ScioResult<Vec<String>> {
+    fn strings<T: hdf5::H5Type>(
+        ds: &Dataset,
+        source: &Path,
+        limits: ReadLimits,
+        as_str: impl Fn(&T) -> &str,
+    ) -> ScioResult<Vec<String>> {
+        let raw = read_label_vector::<T>(ds, source, limits)?;
+        let mut bytes = 0usize;
+        let mut out = Vec::with_capacity(raw.len());
+        for value in &raw {
+            let label = as_str(value);
+            bytes = bytes.saturating_add(label.len());
+            check_limit(
+                bytes,
+                limits.max_hdf5_dataset_bytes,
+                "HDF5 decoded label bytes",
+                source,
+            )?;
+            out.push(label.to_owned());
+        }
+        Ok(out)
+    }
     let desc = ds
         .dtype()
         .and_then(|t| t.to_descriptor())
@@ -31,18 +119,10 @@ pub(crate) fn read_string_dataset(ds: &Dataset, source: &Path) -> ScioResult<Vec
             // HDF5 converts between fixed-length string widths; pick the
             // smallest bucket that fits so buffers stay small.
             match $n {
-                0..=32 => ds
-                    .read_raw::<$ty<32>>()
-                    .map(|v| v.iter().map(|s| s.as_str().to_string()).collect()),
-                33..=128 => ds
-                    .read_raw::<$ty<128>>()
-                    .map(|v| v.iter().map(|s| s.as_str().to_string()).collect()),
-                129..=512 => ds
-                    .read_raw::<$ty<512>>()
-                    .map(|v| v.iter().map(|s| s.as_str().to_string()).collect()),
-                513..=2048 => ds
-                    .read_raw::<$ty<2048>>()
-                    .map(|v| v.iter().map(|s| s.as_str().to_string()).collect()),
+                0..=32 => strings::<$ty<32>>(ds, source, limits, |s| s.as_str()),
+                33..=128 => strings::<$ty<128>>(ds, source, limits, |s| s.as_str()),
+                129..=512 => strings::<$ty<512>>(ds, source, limits, |s| s.as_str()),
+                513..=2048 => strings::<$ty<2048>>(ds, source, limits, |s| s.as_str()),
                 n => {
                     return Err(parse_err(
                         format!(
@@ -54,27 +134,23 @@ pub(crate) fn read_string_dataset(ds: &Dataset, source: &Path) -> ScioResult<Vec
             }
         }};
     }
-    let out: hdf5::Result<Vec<String>> = match desc {
-        TypeDescriptor::VarLenUnicode => ds
-            .read_raw::<VarLenUnicode>()
-            .map(|v| v.iter().map(|s| s.as_str().to_string()).collect()),
-        TypeDescriptor::VarLenAscii => ds
-            .read_raw::<VarLenAscii>()
-            .map(|v| v.iter().map(|s| s.as_str().to_string()).collect()),
+    match desc {
+        TypeDescriptor::VarLenUnicode => {
+            strings::<VarLenUnicode>(ds, source, limits, |s| s.as_str())
+        }
+        TypeDescriptor::VarLenAscii => strings::<VarLenAscii>(ds, source, limits, |s| s.as_str()),
         TypeDescriptor::FixedAscii(n) => fixed!(FixedAscii, n),
         TypeDescriptor::FixedUnicode(n) => fixed!(FixedUnicode, n),
-        other => {
-            return Err(parse_err(
-                format!("expected a string dataset, found {other}"),
-                source,
-            ));
-        }
-    };
-    out.map_err(|e| hdf5_err(e, source))
+        other => Err(parse_err(
+            format!("expected a string dataset, found {other}"),
+            source,
+        )),
+    }
 }
 
 /// Reads a scalar string attribute (variable- or fixed-length). `None` when
 /// the attribute is absent or not a string.
+#[cfg(feature = "h5ad")]
 pub(crate) fn read_attr_string(
     loc: &Location,
     name: &str,
@@ -107,13 +183,18 @@ pub(crate) fn read_attr_string(
 
 /// h5py stores booleans as an int8-backed enum; fall back to raw int8 when
 /// the enum conversion is unavailable.
-pub(crate) fn read_bool_dataset(ds: &Dataset, source: &Path) -> ScioResult<Vec<bool>> {
-    if let Ok(v) = ds.read_raw::<bool>() {
-        return Ok(v);
+#[cfg(feature = "h5ad")]
+pub(crate) fn read_bool_dataset(
+    ds: &Dataset,
+    source: &Path,
+    limits: ReadLimits,
+) -> ScioResult<Vec<bool>> {
+    match read_label_vector::<bool>(ds, source, limits) {
+        Ok(values) => Ok(values),
+        Err(e) if e.code == ErrorCode::ResourceLimit => Err(e),
+        Err(_) => read_label_vector::<i8>(ds, source, limits)
+            .map(|values| values.into_iter().map(|value| value != 0).collect()),
     }
-    ds.read_raw::<i8>()
-        .map(|v| v.into_iter().map(|b| b != 0).collect())
-        .map_err(|e| hdf5_err(e, source))
 }
 
 /// Which axis `indptr` runs over in a compressed-sparse group.
@@ -124,6 +205,7 @@ pub(crate) enum MajorAxis {
     Cells,
     /// One `indptr` slot per gene; `indices` are cell indices. AnnData
     /// `csc_matrix`.
+    #[cfg(feature = "h5ad")]
     Genes,
 }
 
@@ -145,62 +227,60 @@ pub(crate) fn compressed_to_csc(
     strict: bool,
     source: &Path,
     report: &mut IngestReport,
+    limits: ReadLimits,
 ) -> ScioResult<SoaCscMatrix> {
-    SoaCscMatrix::check_dims(n_cells, n_genes).map_err(|e| e.with_path(source.to_path_buf()))?;
-
-    let read_i64 = |name: &str| -> ScioResult<Vec<i64>> {
-        group
-            .dataset(name)
-            .map_err(|_| parse_err(format!("missing {label}/{name}"), source))?
-            .read_raw::<i64>()
-            .map_err(|e| hdf5_err(e, source))
-    };
-    let indptr = read_i64("indptr")?;
-    let indices = read_i64("indices")?;
-    let data: Vec<f32> = group
-        .dataset("data")
-        .map_err(|_| parse_err(format!("missing {label}/data"), source))?
-        .read_raw()
-        .map_err(|e| hdf5_err(e, source))?;
-
+    limits.check_shape(n_cells, n_genes, source)?;
     let (major, minor) = match major_axis {
         MajorAxis::Cells => (n_cells, n_genes),
+        #[cfg(feature = "h5ad")]
         MajorAxis::Genes => (n_genes, n_cells),
     };
-
-    // Structural integrity: always an error, independent of strictness.
-    if indptr.len() != major + 1 {
+    let dataset = |name| {
+        group
+            .dataset(name)
+            .map_err(|_| parse_err(format!("missing {label}/{name}"), source))
+    };
+    let pointers = dataset("indptr")?;
+    let index_dataset = dataset("indices")?;
+    let data_dataset = dataset("data")?;
+    let pointer_count = vector_len(&pointers, source)?;
+    let index_count = vector_len(&index_dataset, source)?;
+    let data_count = vector_len(&data_dataset, source)?;
+    if major.checked_add(1) != Some(pointer_count) {
         return Err(parse_err(
             format!(
-                "{label}/indptr has {} entries, expected {}",
-                indptr.len(),
-                major + 1
+                "{label}/indptr has {pointer_count} entries, expected one more than axis length {major}"
             ),
             source,
         ));
     }
+    if index_count != data_count {
+        return Err(parse_err(
+            format!(
+                "{label}/indices ({index_count}) and {label}/data ({data_count}) length mismatch"
+            ),
+            source,
+        ));
+    }
+    limits.check_entries(data_count, source)?;
+    check_read_buffer(pointer_count, size_of::<i64>(), limits, source)?;
+    check_read_buffer(index_count, size_of::<i64>(), limits, source)?;
+    check_read_buffer(data_count, size_of::<f32>(), limits, source)?;
+
+    let indptr: Vec<i64> = pointers.read_raw().map_err(|e| hdf5_err(e, source))?;
     if indptr.first().copied() != Some(0) || indptr.windows(2).any(|w| w[0] > w[1]) {
         return Err(parse_err(
             format!("{label}/indptr must start at 0 and be non-decreasing"),
             source,
         ));
     }
-    if indices.len() != data.len() {
-        return Err(parse_err(
-            format!(
-                "{label}/indices ({}) and {label}/data ({}) length mismatch",
-                indices.len(),
-                data.len()
-            ),
-            source,
-        ));
-    }
-    if *indptr.last().unwrap_or(&0) as usize != indices.len() {
+    if usize::try_from(*indptr.last().unwrap_or(&0)).ok() != Some(index_count) {
         return Err(parse_err(
             format!("{label}/indptr tail does not match {label}/indices length"),
             source,
         ));
     }
+    let indices: Vec<i64> = index_dataset.read_raw().map_err(|e| hdf5_err(e, source))?;
     if indices.iter().any(|&i| i < 0) {
         return Err(parse_err(
             format!("{label}/indices contains a negative index"),
@@ -208,14 +288,15 @@ pub(crate) fn compressed_to_csc(
         ));
     }
 
+    let data: Vec<f32> = data_dataset.read_raw().map_err(|e| hdf5_err(e, source))?;
     let mut triplets: Vec<(u32, u32, f32)> = Vec::with_capacity(data.len());
     for major_i in 0..major {
         let start = indptr[major_i] as usize;
         let end = indptr[major_i + 1] as usize;
         for k in start..end {
-            let minor_i = indices[k] as usize;
+            let minor_i = indices[k] as u64;
             let val = data[k];
-            if minor_i >= minor {
+            if minor_i >= minor as u64 {
                 if strict {
                     return Err(ScioError::new(
                         ErrorCode::ValidationError,
@@ -244,8 +325,10 @@ pub(crate) fn compressed_to_csc(
                 report.explicit_zeros += 1;
                 continue;
             }
+            let minor_i = minor_i as usize;
             let (cell, gene) = match major_axis {
                 MajorAxis::Cells => (major_i, minor_i),
+                #[cfg(feature = "h5ad")]
                 MajorAxis::Genes => (minor_i, major_i),
             };
             triplets.push((cell as u32, gene as u32, val));

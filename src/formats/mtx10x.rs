@@ -1,20 +1,19 @@
 //! 10x Matrix Market reader (`matrix.mtx[.gz]` + features/genes + barcodes).
 
 use std::collections::BTreeSet;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use flate2::read::GzDecoder;
 use rustc_hash::FxHashSet;
 use tracing::warn;
 
 use crate::error::{ErrorCode, ScioError, ScioResult};
+use crate::limits::{ReadLimits, check_limit};
 use crate::model::{
     CountMismatch, IngestReport, InputMetadata, MatrixKind, MatrixStats, Provenance, ShapeProbe,
     SoaCscMatrix,
 };
 use crate::normalize::{normalize_barcode, normalize_gene_id, normalize_gene_symbol, strip_bom};
+use crate::text_input::TextInput;
 
 #[derive(Debug, Clone)]
 pub struct MtxDatasetPaths {
@@ -45,27 +44,30 @@ pub fn contains_mtx_dataset(path: &Path) -> ScioResult<bool> {
 }
 
 pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
-    let (metadata, _) = read_mtx(path, strict)?;
+    let (metadata, _) = read_mtx(path, strict, ReadLimits::default())?;
     Ok(metadata)
 }
 
 pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
-    let (_, matrix) = read_mtx(path, strict)?;
+    let (_, matrix) = read_mtx(path, strict, ReadLimits::default())?;
     Ok(matrix)
 }
 
 /// Single-pass entry point used by [`Reader::read_all`].
-pub(crate) fn read_mtx(path: &Path, strict: bool) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
+pub(crate) fn read_mtx(
+    path: &Path,
+    strict: bool,
+    limits: ReadLimits,
+) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
     let ds = discover(path)?;
-    let matrix_reader = open_maybe_gz(&ds.matrix)?;
-    let mut parsed = parse_matrix_market(matrix_reader, &ds.matrix, strict)?;
+    let mut parsed = parse_matrix_market(&ds.matrix, strict, limits)?;
     let mut report = std::mem::take(&mut parsed.report);
 
     let (mut gene_ids, mut gene_symbols, feature_types) =
         if let Some(features_path) = ds.features.as_ref() {
-            parse_features(features_path, strict, &mut report)?
+            parse_features(features_path, strict, &mut report, limits)?
         } else if let Some(genes_path) = ds.genes.as_ref() {
-            parse_features(genes_path, strict, &mut report)?
+            parse_features(genes_path, strict, &mut report, limits)?
         } else {
             let synth: Vec<String> = (0..parsed.n_genes)
                 .map(|i| normalize_gene_id("", None, i))
@@ -73,7 +75,7 @@ pub(crate) fn read_mtx(path: &Path, strict: bool) -> ScioResult<(InputMetadata, 
             (synth.clone(), synth, None)
         };
     let mut barcodes = if let Some(path) = ds.barcodes.as_ref() {
-        parse_barcodes(path, &mut report)?
+        parse_barcodes(path, &mut report, limits)?
     } else {
         (0..parsed.n_cells).map(normalize_barcode_idx).collect()
     };
@@ -164,18 +166,16 @@ pub(crate) fn read_mtx(path: &Path, strict: bool) -> ScioResult<(InputMetadata, 
 
 /// Dimensions from the Matrix Market header plus the label files, applying
 /// the same transposition rule as [`read_mtx`], without reading entries.
-pub(crate) fn read_shape(path: &Path) -> ScioResult<ShapeProbe> {
+pub(crate) fn read_shape(path: &Path, limits: ReadLimits) -> ScioResult<ShapeProbe> {
     let ds = discover(path)?;
-    let reader = open_maybe_gz(&ds.matrix)?;
+    let mut input = TextInput::open(&ds.matrix, limits)?;
+    let mut buffer = Vec::new();
     let mut n_rows = None::<usize>;
     let mut n_cols = None::<usize>;
-    for (line_no, line) in reader.lines().enumerate() {
-        let line = line?;
-        let line = if line_no == 0 {
-            strip_bom(&line)
-        } else {
-            &line
-        };
+    let mut line_no = 0;
+    while let Some(line) = input.next_str(&mut buffer)? {
+        line_no += 1;
+        let line = if line_no == 1 { strip_bom(line) } else { line };
         let t = line.trim();
         if t.is_empty() || t.starts_with('%') {
             continue;
@@ -189,6 +189,9 @@ pub(crate) fn read_shape(path: &Path) -> ScioResult<ShapeProbe> {
         };
         n_rows = Some(parse(header.next(), "n_rows")?);
         n_cols = Some(parse(header.next(), "n_cols")?);
+        if let Some(nnz) = header.next() {
+            limits.check_entries(parse(Some(nnz), "nnz")?, &ds.matrix)?;
+        }
         break;
     }
     let (Some(mut n_genes), Some(mut n_cells)) = (n_rows, n_cols) else {
@@ -196,17 +199,18 @@ pub(crate) fn read_shape(path: &Path) -> ScioResult<ShapeProbe> {
             .with_path(ds.matrix.clone()));
     };
 
+    limits.check_shape(n_cells, n_genes, &ds.matrix)?;
     let mut scratch = IngestReport::default();
     let features_path = ds.features.as_ref().or(ds.genes.as_ref());
     let (n_feature_labels, feature_types) = match features_path {
         Some(p) => {
-            let (ids, _, types) = parse_features(p, false, &mut scratch)?;
+            let (ids, _, types) = parse_features(p, false, &mut scratch, limits)?;
             (Some(ids.len()), types)
         }
         None => (None, None),
     };
     let n_barcode_labels = match ds.barcodes.as_ref() {
-        Some(p) => Some(parse_barcodes(p, &mut scratch)?.len()),
+        Some(p) => Some(parse_barcodes(p, &mut scratch, limits)?.len()),
         None => None,
     };
     if let (Some(nf), Some(nb)) = (n_feature_labels, n_barcode_labels) {
@@ -409,11 +413,7 @@ fn parse_value(tok: &[u8], field: MtxField) -> Option<f32> {
     std::str::from_utf8(tok).ok()?.parse::<f32>().ok()
 }
 
-fn parse_matrix_market(
-    mut reader: BufReader<Box<dyn Read>>,
-    source: &Path,
-    strict: bool,
-) -> ScioResult<ParsedMtx> {
+fn parse_matrix_market(source: &Path, strict: bool, limits: ReadLimits) -> ScioResult<ParsedMtx> {
     let mut n_rows = None::<usize>;
     let mut n_cols = None::<usize>;
     let mut nnz_hint = None::<usize>;
@@ -433,11 +433,8 @@ fn parse_matrix_market(
     // One reusable buffer instead of a String per line.
     let mut buf: Vec<u8> = Vec::with_capacity(256);
     let mut line_no = 0usize;
-    loop {
-        buf.clear();
-        if reader.read_until(b'\n', &mut buf)? == 0 {
-            break;
-        }
+    let mut input = TextInput::open(source, limits)?;
+    while input.next(&mut buf)? {
         line_no += 1;
         let mut line: &[u8] = &buf;
         if line_no == 1 && line.starts_with(UTF8_BOM_BYTES) {
@@ -479,21 +476,21 @@ fn parse_matrix_market(
             let c = take_token(&mut cur)
                 .and_then(parse_uint)
                 .ok_or_else(|| header_err(source, line_no - 1))?;
-            // Third header field: number of entries that follow. Used to
-            // detect truncated files and to pre-size the triplet buffer.
+            limits.check_shape(c, r, source)?;
+            // Bound and validate the entry count before reserving from the hint.
             match take_token(&mut cur) {
                 Some(tok) => {
                     let hint = parse_uint(tok).ok_or_else(|| {
                         ScioError::new(ErrorCode::ParseError, "invalid nnz in MTX header")
                             .with_path(source.to_path_buf())
                     })?;
+                    limits.check_entries(hint, source)?;
                     nnz_hint = Some(hint);
                     triplets.reserve(hint.min(MAX_RESERVED_ENTRIES));
                 }
                 None if strict => return Err(header_err(source, line_no - 1)),
                 None => {}
             }
-            SoaCscMatrix::check_dims(c, r).map_err(|e| e.with_path(source.to_path_buf()))?;
             n_rows = Some(r);
             n_cols = Some(c);
             continue;
@@ -501,6 +498,7 @@ fn parse_matrix_market(
         let field = field.unwrap_or(MtxField::Real);
 
         entries_seen += 1;
+        limits.check_entries(entries_seen, source)?;
         let mut cur = line;
         let row_1 = take_token(&mut cur)
             .and_then(parse_uint)
@@ -594,7 +592,7 @@ const UTF8_BOM_BYTES: &[u8] = "\u{feff}".as_bytes();
 
 /// Upper bound on entries pre-allocated from the header hint so a bogus
 /// header cannot trigger a multi-gigabyte allocation up front.
-const MAX_RESERVED_ENTRIES: usize = 1 << 26;
+const MAX_RESERVED_ENTRIES: usize = 1 << 16;
 
 fn header_err(source: &Path, line_no: usize) -> ScioError {
     ScioError::new(
@@ -613,27 +611,36 @@ fn parse_features(
     path: &Path,
     strict: bool,
     report: &mut IngestReport,
+    limits: ReadLimits,
 ) -> ScioResult<(Vec<String>, Vec<String>, Option<Vec<String>>)> {
-    let reader = open_maybe_gz(path)?;
+    let mut input = TextInput::open(path, limits)?;
+    let mut buffer = Vec::new();
     let mut ids = Vec::<String>::new();
     let mut symbols = Vec::<String>::new();
     let mut types = Vec::<String>::new();
     let mut saw_type_column = false;
     let mut single_column_row: Option<usize> = None;
 
-    for (line_no, line) in reader.lines().enumerate() {
-        let line = line?;
-        let line = if line_no == 0 {
-            let stripped = strip_bom(&line);
+    let mut line_no = 0;
+    while let Some(line) = input.next_str(&mut buffer)? {
+        line_no += 1;
+        let line = if line_no == 1 {
+            let stripped = strip_bom(line);
             report.bom_stripped |= stripped.len() != line.len();
             stripped
         } else {
-            &line
+            line
         };
         let t = line.trim_end_matches(['\r', '\n']);
         if t.trim().is_empty() {
             continue;
         }
+        check_limit(
+            ids.len() + 1,
+            limits.max_axis_len,
+            "feature label count",
+            path,
+        )?;
         let mut it = t.splitn(4, '\t');
         let id = it.next().unwrap_or("").trim();
         let sym = it.next().map(|s| s.trim());
@@ -660,7 +667,7 @@ fn parse_features(
             ErrorCode::ValidationError,
             format!(
                 "legacy genes.tsv must have <id>\\t<symbol> per row (line {} has 1 column)",
-                line_no + 1
+                line_no
             ),
         )
         .with_path(path.to_path_buf()));
@@ -669,22 +676,34 @@ fn parse_features(
     Ok((ids, symbols, saw_type_column.then_some(types)))
 }
 
-fn parse_barcodes(path: &Path, report: &mut IngestReport) -> ScioResult<Vec<String>> {
-    let reader = open_maybe_gz(path)?;
+fn parse_barcodes(
+    path: &Path,
+    report: &mut IngestReport,
+    limits: ReadLimits,
+) -> ScioResult<Vec<String>> {
+    let mut input = TextInput::open(path, limits)?;
+    let mut buffer = Vec::new();
     let mut out = Vec::new();
-    for (i, line) in reader.lines().enumerate() {
-        let line = line?;
-        let line = if i == 0 {
-            let stripped = strip_bom(&line);
+    let mut line_no = 0;
+    while let Some(line) = input.next_str(&mut buffer)? {
+        line_no += 1;
+        let line = if line_no == 1 {
+            let stripped = strip_bom(line);
             report.bom_stripped |= stripped.len() != line.len();
             stripped
         } else {
-            &line
+            line
         };
         if line.trim().is_empty() {
             continue;
         }
-        out.push(normalize_barcode(line, i));
+        check_limit(
+            out.len() + 1,
+            limits.max_axis_len,
+            "barcode label count",
+            path,
+        )?;
+        out.push(normalize_barcode(line, line_no - 1));
     }
     Ok(out)
 }
@@ -845,29 +864,4 @@ fn extract_prefix(name: &str) -> Option<&str> {
         }
     }
     None
-}
-
-fn open_maybe_gz(path: &Path) -> ScioResult<BufReader<Box<dyn Read>>> {
-    let f = File::open(path).map_err(|e| {
-        let code = if e.kind() == std::io::ErrorKind::NotFound {
-            ErrorCode::MissingFile
-        } else {
-            ErrorCode::Io
-        };
-        ScioError::new(code, e.to_string())
-            .with_path(path)
-            .with_source(e)
-    })?;
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("gz"))
-        .unwrap_or(false)
-    {
-        // Buffer the raw file so GzDecoder gets larger reads.
-        let buffered_file = BufReader::with_capacity(64 * 1024, f);
-        Ok(BufReader::new(Box::new(GzDecoder::new(buffered_file))))
-    } else {
-        Ok(BufReader::new(Box::new(f)))
-    }
 }

@@ -1,8 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::detect::{DetectedFormat, detect_input_format};
+use crate::detect::{DetectedFormat, detect_with_limits};
 use crate::error::{ErrorCode, ScioError, ScioResult};
+use crate::limits::ReadLimits;
 use crate::model::{CanonicalData, InputMetadata, Marginals, MatrixStats, SoaCscMatrix};
 use crate::normalize::{make_labels_unique, strip_ensembl_version};
 
@@ -84,6 +85,7 @@ impl Default for ReaderOptions {
 pub struct Reader {
     input: PathBuf,
     options: ReaderOptions,
+    limits: ReadLimits,
     detected: OnceLock<DetectedFormat>,
     /// Metadata of the last full parse; serves later `read_metadata` calls
     /// without touching the input again. The matrix is never cached.
@@ -95,6 +97,7 @@ impl Clone for Reader {
         Self {
             input: self.input.clone(),
             options: self.options.clone(),
+            limits: self.limits,
             detected: OnceLock::new(),
             metadata: OnceLock::new(),
         }
@@ -109,6 +112,7 @@ impl Reader {
                 strict: true,
                 ..ReaderOptions::default()
             },
+            limits: ReadLimits::default(),
             detected: OnceLock::new(),
             metadata: OnceLock::new(),
         }
@@ -118,9 +122,18 @@ impl Reader {
         Self {
             input: input.as_ref().to_path_buf(),
             options,
+            limits: ReadLimits::default(),
             detected: OnceLock::new(),
             metadata: OnceLock::new(),
         }
+    }
+
+    /// Sets the input resource limits and discards any cached reads.
+    pub fn with_limits(mut self, limits: ReadLimits) -> Self {
+        self.limits = limits;
+        self.detected = OnceLock::new();
+        self.metadata = OnceLock::new();
+        self
     }
 
     /// `(n_cells, n_genes)` of the matrix `read_all` would return, obtained
@@ -128,13 +141,21 @@ impl Reader {
     /// entries. Honors the feature-type filter and MTX transposition.
     pub fn read_shape(&self) -> ScioResult<(usize, usize)> {
         let probe = match self.detected_format()? {
-            DetectedFormat::Mtx10x => crate::formats::mtx10x::read_shape(&self.input)?,
-            DetectedFormat::BdRhapsodyWta => crate::formats::bd_rhapsody::read_shape(&self.input)?,
-            DetectedFormat::DenseTsvCsv => crate::formats::dense::read_shape(&self.input)?,
-            DetectedFormat::H5ad => {
-                crate::formats::h5ad::read_shape(&self.input, &self.options.h5ad_source)?
+            DetectedFormat::Mtx10x => crate::formats::mtx10x::read_shape(&self.input, self.limits)?,
+            DetectedFormat::BdRhapsodyWta => {
+                crate::formats::bd_rhapsody::read_shape(&self.input, self.limits)?
             }
-            DetectedFormat::TenxH5 => crate::formats::tenx_h5::read_shape(&self.input)?,
+            DetectedFormat::DenseTsvCsv => {
+                crate::formats::dense::read_shape(&self.input, self.limits)?
+            }
+            DetectedFormat::H5ad => crate::formats::h5ad::read_shape(
+                &self.input,
+                &self.options.h5ad_source,
+                self.limits,
+            )?,
+            DetectedFormat::TenxH5 => {
+                crate::formats::tenx_h5::read_shape(&self.input, self.limits)?
+            }
             DetectedFormat::Loom => crate::formats::loom::read_shape(&self.input)?,
         };
         let n_genes = match (&self.options.feature_types, probe.feature_types.as_ref()) {
@@ -151,7 +172,7 @@ impl Reader {
         if let Some(fmt) = self.detected.get() {
             return Ok(*fmt);
         }
-        let fmt = detect_input_format(&self.input)?;
+        let fmt = detect_with_limits(&self.input, self.limits)?;
         let _ = self.detected.set(fmt);
         Ok(fmt)
     }
@@ -179,17 +200,24 @@ impl Reader {
     fn load(&self) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
         let strict = self.options.strict;
         let (mut metadata, mut matrix) = match self.detected_format()? {
-            DetectedFormat::Mtx10x => crate::formats::mtx10x::read_mtx(&self.input, strict)?,
+            DetectedFormat::Mtx10x => {
+                crate::formats::mtx10x::read_mtx(&self.input, strict, self.limits)?
+            }
             DetectedFormat::BdRhapsodyWta => {
-                crate::formats::bd_rhapsody::read_all(&self.input, strict)?
+                crate::formats::bd_rhapsody::read_all(&self.input, strict, self.limits)?
             }
             DetectedFormat::DenseTsvCsv => {
-                crate::formats::dense::parse_dense_full(&self.input, strict)?
+                crate::formats::dense::parse_dense_full(&self.input, strict, self.limits)?
             }
-            DetectedFormat::H5ad => {
-                crate::formats::h5ad::read_all(&self.input, strict, &self.options.h5ad_source)?
+            DetectedFormat::H5ad => crate::formats::h5ad::read_all(
+                &self.input,
+                strict,
+                &self.options.h5ad_source,
+                self.limits,
+            )?,
+            DetectedFormat::TenxH5 => {
+                crate::formats::tenx_h5::read_all(&self.input, strict, self.limits)?
             }
-            DetectedFormat::TenxH5 => crate::formats::tenx_h5::read_all(&self.input, strict)?,
             DetectedFormat::Loom => {
                 // Stub backend; surfaces FeatureDisabled.
                 let m = crate::formats::loom::read_metadata(&self.input, strict)?;

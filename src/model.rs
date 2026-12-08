@@ -24,7 +24,7 @@ impl SoaCscMatrix {
     /// invariants (monotonic `col_ptr`, strictly increasing rows per column,
     /// in-range row indices).
     pub fn validate(&self) -> ScioResult<()> {
-        if self.col_ptr.len() != self.n_cells + 1 {
+        if Some(self.col_ptr.len()) != self.n_cells.checked_add(1) {
             return Err(ScioError::new(
                 ErrorCode::ValidationError,
                 "col_ptr length must be n_cells + 1",
@@ -43,7 +43,7 @@ impl SoaCscMatrix {
             ));
         }
         if let Some(&last) = self.col_ptr.last()
-            && last as usize != self.row_idx.len()
+            && usize::try_from(last).ok() != Some(self.row_idx.len())
         {
             return Err(ScioError::new(
                 ErrorCode::ValidationError,
@@ -62,8 +62,7 @@ impl SoaCscMatrix {
                 "CSC values must be finite and nonzero",
             ));
         }
-        let bound = self.n_genes as u32;
-        if self.row_idx.iter().any(|&r| r >= bound) {
+        if self.row_idx.iter().any(|&r| r as usize >= self.n_genes) {
             return Err(ScioError::new(
                 ErrorCode::ValidationError,
                 "row_idx contains an out-of-range gene index",
@@ -84,7 +83,10 @@ impl SoaCscMatrix {
     /// Rejects shapes whose indices cannot be represented by the `u32`
     /// triplet/row-index layout.
     pub fn check_dims(n_cells: usize, n_genes: usize) -> ScioResult<()> {
-        if n_cells > u32::MAX as usize || n_genes > u32::MAX as usize {
+        if n_cells.checked_add(1).is_none()
+            || n_cells > u32::MAX as usize
+            || n_genes > u32::MAX as usize
+        {
             return Err(ScioError::new(
                 ErrorCode::ValidationError,
                 format!("shape {n_cells}x{n_genes} exceeds the u32 index range"),

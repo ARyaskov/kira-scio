@@ -96,6 +96,29 @@ let reader = Reader::with_options("/path/to/input", ReaderOptions {
 | MTX stored cells x genes, both label files fit the swapped shape | transposed, flagged | same |
 | Structural corruption (inconsistent `indptr`, unreadable header) | error | error |
 
+## Read limits
+
+`Reader` applies limits before feature filtering, in strict and lenient mode.
+The defaults are 10 million labels or positions per axis, 100 million matrix
+entries (including zeros), 16 GiB of decoded text per file, 64 MiB per decoded
+line, and 1 GiB per HDF5 read buffer. Exceeding a limit returns
+`ErrorCode::ResourceLimit`. The shape probe applies the limits to the data it
+reads or counts, without loading sparse matrix arrays.
+
+```rust
+use kira_scio::{ReadLimits, Reader};
+
+let reader = Reader::new("/path/to/input").with_limits(ReadLimits {
+    max_entries: 10_000_000,
+    max_text_bytes: 512 * 1024 * 1024,
+    ..ReadLimits::default()
+});
+```
+
+HDF5 dataset buffers and decoded label bytes are bounded individually. Native
+HDF5 allocations, including variable-length string payloads during decoding,
+are outside the buffer limit.
+
 ## HDF5-based formats
 
 Build with `--features h5ad` and/or `--features tenx-h5`. The bindings are `hdf5-metno` (HDF5 1.8 through 2.x); point `HDF5_DIR` at your installation if it is not on the default search path (for example `HDF5_DIR=/opt/homebrew/opt/hdf5`).

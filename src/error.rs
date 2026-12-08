@@ -16,6 +16,7 @@ pub enum ErrorCode {
     ValidationError,
     FeatureDisabled,
     Io,
+    ResourceLimit,
 }
 
 impl ErrorCode {
@@ -30,6 +31,7 @@ impl ErrorCode {
             Self::ValidationError => "validation_error",
             Self::FeatureDisabled => "feature_disabled",
             Self::Io => "io",
+            Self::ResourceLimit => "resource_limit",
         }
     }
 
@@ -43,6 +45,7 @@ impl ErrorCode {
         Self::ValidationError,
         Self::FeatureDisabled,
         Self::Io,
+        Self::ResourceLimit,
     ];
 }
 

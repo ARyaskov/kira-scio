@@ -28,14 +28,15 @@ use crate::model::ShapeProbe;
 use crate::model::{InputMetadata, SoaCscMatrix};
 
 use crate::api::H5adSource;
+use crate::limits::ReadLimits;
 
 pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
-    let (md, _) = read_all(path, strict, &H5adSource::X)?;
+    let (md, _) = read_all(path, strict, &H5adSource::X, ReadLimits::default())?;
     Ok(md)
 }
 
 pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
-    let (_, mx) = read_all(path, strict, &H5adSource::X)?;
+    let (_, mx) = read_all(path, strict, &H5adSource::X, ReadLimits::default())?;
     Ok(mx)
 }
 
@@ -44,6 +45,7 @@ pub(crate) fn read_all(
     path: &Path,
     _strict: bool,
     _source: &H5adSource,
+    _limits: ReadLimits,
 ) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
     Err(ScioError::new(
         ErrorCode::FeatureDisabled,
@@ -53,7 +55,11 @@ pub(crate) fn read_all(
 }
 
 #[cfg(not(feature = "h5ad"))]
-pub(crate) fn read_shape(path: &Path, _source: &H5adSource) -> ScioResult<ShapeProbe> {
+pub(crate) fn read_shape(
+    path: &Path,
+    _source: &H5adSource,
+    _limits: ReadLimits,
+) -> ScioResult<ShapeProbe> {
     Err(ScioError::new(
         ErrorCode::FeatureDisabled,
         "h5ad feature is disabled for this build",
@@ -71,12 +77,14 @@ mod imp {
     use hdf5::{Dataset, File, Group};
     use tracing::warn;
 
+    use super::ReadLimits;
     use crate::api::H5adSource;
     use crate::error::{ErrorCode, ScioError, ScioResult};
     use crate::formats::hdf5_util::{
-        MajorAxis, compressed_to_csc, hdf5_err, parse_err, read_attr_string, read_bool_dataset,
-        read_string_dataset,
+        MajorAxis, check_read_buffer, compressed_to_csc, hdf5_err, matrix_dimensions, parse_err,
+        read_attr_string, read_bool_dataset, read_label_vector, read_string_dataset,
     };
+    use crate::limits::check_limit;
     use crate::model::{
         IngestReport, InputMetadata, MatrixKind, MatrixStats, Provenance, ShapeProbe, SoaCscMatrix,
     };
@@ -107,28 +115,68 @@ mod imp {
             .map_err(|e| ScioError::new(ErrorCode::Io, e.to_string()).with_path(path.to_path_buf()))
     }
 
+    enum MatrixInput {
+        Sparse(Group),
+        Dense(Dataset),
+    }
+
+    impl MatrixInput {
+        fn open(file: &File, matrix_path: &str, source: &Path) -> ScioResult<Self> {
+            if !file.link_exists(matrix_path) {
+                return Err(ScioError::new(
+                    ErrorCode::MissingFile,
+                    format!("requested matrix /{matrix_path} is not present in the file"),
+                )
+                .with_path(source));
+            }
+            if let Ok(group) = file.group(matrix_path) {
+                return Ok(Self::Sparse(group));
+            }
+            if let Ok(dataset) = file.dataset(matrix_path) {
+                return Ok(Self::Dense(dataset));
+            }
+            Err(parse_err(
+                format!("/{matrix_path} is neither a group nor a dataset"),
+                source,
+            ))
+        }
+
+        fn shape(&self, source: &Path, limits: ReadLimits) -> ScioResult<(usize, usize)> {
+            match self {
+                Self::Sparse(group) => read_shape_attr(group, source, limits),
+                Self::Dense(dataset) => {
+                    let dims = dataset.space().map_err(|e| hdf5_err(e, source))?.shape();
+                    let [cells, genes] = dims.as_slice() else {
+                        return Err(parse_err(format!("{} must be 2D", dataset.name()), source));
+                    };
+                    limits.check_shape(*cells, *genes, source)?;
+                    limits.check_dense_entries(*cells, *genes, source)?;
+                    Ok((*cells, *genes))
+                }
+            }
+        }
+    }
+
     /// Shape from the matrix metadata plus the feature-type column; no
     /// entries are read.
-    pub(crate) fn read_shape(path: &Path, which: &H5adSource) -> ScioResult<ShapeProbe> {
+    pub(crate) fn read_shape(
+        path: &Path,
+        which: &H5adSource,
+        limits: ReadLimits,
+    ) -> ScioResult<ShapeProbe> {
         let file = open(path)?;
         let (matrix_path, var_path) = matrix_and_var_paths(which);
-        let (n_cells, n_genes) = if let Ok(group) = file.group(&matrix_path) {
-            read_shape_attr(&group, path)?
-        } else if let Ok(ds) = file.dataset(&matrix_path) {
-            let dims = ds.shape();
-            if dims.len() != 2 {
-                return Err(parse_err(format!("dense /{matrix_path} must be 2D"), path));
-            }
-            (dims[0], dims[1])
-        } else {
-            return Err(ScioError::new(
-                ErrorCode::MissingFile,
-                format!("requested matrix /{matrix_path} is not present in the file"),
-            )
-            .with_path(path.to_path_buf()));
-        };
-        let feature_types =
-            read_var_column(&file, var_path, FEATURE_TYPE_COLUMNS, n_genes, false, path)?;
+        let (n_cells, n_genes) =
+            MatrixInput::open(&file, &matrix_path, path)?.shape(path, limits)?;
+        let feature_types = read_var_column(
+            &file,
+            var_path,
+            FEATURE_TYPE_COLUMNS,
+            n_genes,
+            false,
+            path,
+            limits,
+        )?;
         Ok(ShapeProbe {
             n_cells,
             n_genes,
@@ -156,24 +204,20 @@ mod imp {
         path: &Path,
         strict: bool,
         which: &H5adSource,
+        limits: ReadLimits,
     ) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
         let file = open(path)?;
         let mut report = IngestReport::default();
         let (matrix_path, var_path) = matrix_and_var_paths(which);
-        if !file.link_exists(&matrix_path) {
-            return Err(ScioError::new(
-                ErrorCode::MissingFile,
-                format!("requested matrix /{matrix_path} is not present in the file"),
-            )
-            .with_path(path.to_path_buf()));
-        }
+        let input = MatrixInput::open(&file, &matrix_path, path)?;
+        let (n_cells, n_genes) = input.shape(path, limits)?;
 
-        let barcodes = read_index(&file, "obs", BARCODE_FALLBACKS, path)?
+        let barcodes = read_index(&file, "obs", BARCODE_FALLBACKS, path, limits)?
             .into_iter()
             .enumerate()
             .map(|(i, b)| normalize_barcode(&b, i))
             .collect::<Vec<_>>();
-        let gene_raw_ids = read_index(&file, var_path, GENE_ID_FALLBACKS, path)?;
+        let gene_raw_ids = read_index(&file, var_path, GENE_ID_FALLBACKS, path, limits)?;
         let gene_symbols_raw = read_var_column(
             &file,
             var_path,
@@ -181,6 +225,7 @@ mod imp {
             gene_raw_ids.len(),
             strict,
             path,
+            limits,
         )?;
         let feature_types = read_var_column(
             &file,
@@ -189,6 +234,7 @@ mod imp {
             gene_raw_ids.len(),
             strict,
             path,
+            limits,
         )?;
 
         let gene_ids = gene_raw_ids
@@ -209,7 +255,27 @@ mod imp {
                 .collect(),
         };
 
-        let matrix = read_matrix_at(&file, &matrix_path, strict, path, &mut report)?;
+        let matrix = match input {
+            MatrixInput::Sparse(group) => compressed_to_csc(
+                &group,
+                &matrix_path,
+                sparse_layout(&group, path)?,
+                n_cells,
+                n_genes,
+                strict,
+                path,
+                &mut report,
+                limits,
+            )?,
+            MatrixInput::Dense(dataset) => read_dense_x(
+                &dataset,
+                (n_cells, n_genes),
+                strict,
+                path,
+                &mut report,
+                limits,
+            )?,
+        };
         if matrix.n_cells != barcodes.len() || matrix.n_genes != gene_ids.len() {
             return Err(ScioError::new(
                 ErrorCode::DimensionMismatch,
@@ -253,9 +319,14 @@ mod imp {
     /// Reads one string column of an anndata dataframe group. Missing values
     /// (nullable mask, negative categorical code) become empty strings so the
     /// caller can synthesize a label.
-    fn read_string_column(group: &Group, name: &str, source: &Path) -> ScioResult<Vec<String>> {
+    fn read_string_column(
+        group: &Group,
+        name: &str,
+        source: &Path,
+        limits: ReadLimits,
+    ) -> ScioResult<Vec<String>> {
         if let Ok(ds) = group.dataset(name) {
-            return read_string_dataset(&ds, source);
+            return read_string_dataset(&ds, source, limits);
         }
         let sub = group.group(name).map_err(|_| {
             parse_err(
@@ -269,9 +340,9 @@ mod imp {
                 let values_ds = sub.dataset("values").map_err(|_| {
                     parse_err(format!("column {name}: missing values dataset"), source)
                 })?;
-                let mut values = read_string_dataset(&values_ds, source)?;
+                let mut values = read_string_dataset(&values_ds, source, limits)?;
                 if let Ok(mask_ds) = sub.dataset("mask") {
-                    let mask = read_bool_dataset(&mask_ds, source)?;
+                    let mask = read_bool_dataset(&mask_ds, source, limits)?;
                     if mask.len() != values.len() {
                         return Err(parse_err(
                             format!("column {name}: mask/values length mismatch"),
@@ -290,27 +361,35 @@ mod imp {
                 let categories_ds = sub.dataset("categories").map_err(|_| {
                     parse_err(format!("column {name}: missing categories dataset"), source)
                 })?;
-                let categories = read_string_dataset(&categories_ds, source)?;
-                let codes: Vec<i64> = sub
-                    .dataset("codes")
-                    .map_err(|_| {
-                        parse_err(format!("column {name}: missing codes dataset"), source)
-                    })?
-                    .read_raw()
-                    .map_err(|e| hdf5_err(e, source))?;
+                let categories = read_string_dataset(&categories_ds, source, limits)?;
+                let dataset = sub.dataset("codes").map_err(|_| {
+                    parse_err(format!("column {name}: missing codes dataset"), source)
+                })?;
+                let codes = read_label_vector::<i64>(&dataset, source, limits)?;
+                let mut bytes = 0usize;
                 codes
                     .into_iter()
                     .map(|c| {
                         if c < 0 {
-                            Ok(String::new())
-                        } else {
-                            categories.get(c as usize).cloned().ok_or_else(|| {
+                            return Ok(String::new());
+                        }
+                        let label = usize::try_from(c)
+                            .ok()
+                            .and_then(|index| categories.get(index))
+                            .ok_or_else(|| {
                                 parse_err(
                                     format!("column {name}: categorical code {c} out of range"),
                                     source,
                                 )
-                            })
-                        }
+                            })?;
+                        bytes = bytes.saturating_add(label.len());
+                        check_limit(
+                            bytes,
+                            limits.max_hdf5_dataset_bytes,
+                            "HDF5 decoded label bytes",
+                            source,
+                        )?;
+                        Ok(label.clone())
                     })
                     .collect()
             }
@@ -329,6 +408,7 @@ mod imp {
         group_name: &str,
         fallbacks: &[&str],
         source: &Path,
+        limits: ReadLimits,
     ) -> ScioResult<Vec<String>> {
         let group = file.group(group_name).map_err(|_| {
             ScioError::new(
@@ -350,7 +430,7 @@ mod imp {
         }
         for cand in &candidates {
             if group.link_exists(cand) {
-                return read_string_column(&group, cand, source);
+                return read_string_column(&group, cand, source, limits);
             }
         }
         Err(parse_err(
@@ -369,6 +449,7 @@ mod imp {
         n_genes: usize,
         strict: bool,
         source: &Path,
+        limits: ReadLimits,
     ) -> ScioResult<Option<Vec<String>>> {
         let Ok(var) = file.group(var_path) else {
             return Ok(None);
@@ -377,7 +458,7 @@ mod imp {
             if !var.link_exists(col) {
                 continue;
             }
-            let outcome = read_string_column(&var, col, source).and_then(|values| {
+            let outcome = read_string_column(&var, col, source, limits).and_then(|values| {
                 if values.len() == n_genes {
                     Ok(values)
                 } else {
@@ -389,7 +470,7 @@ mod imp {
             });
             match outcome {
                 Ok(values) => return Ok(Some(values)),
-                Err(err) if strict => return Err(err),
+                Err(err) if strict || err.code == ErrorCode::ResourceLimit => return Err(err),
                 Err(err) => {
                     warn!(path = %source.display(), column = col, "ignoring var column: {err}");
                 }
@@ -399,26 +480,6 @@ mod imp {
     }
 
     // ---------------------------------------------------------------- matrix
-
-    fn read_matrix_at(
-        file: &File,
-        matrix_path: &str,
-        strict: bool,
-        source: &Path,
-        report: &mut IngestReport,
-    ) -> ScioResult<SoaCscMatrix> {
-        // The matrix may be a Group (sparse CSR/CSC) or a Dataset (dense).
-        if let Ok(group) = file.group(matrix_path) {
-            return read_sparse_x(&group, strict, source, report);
-        }
-        if let Ok(dataset) = file.dataset(matrix_path) {
-            return read_dense_x(&dataset, strict, source, report);
-        }
-        Err(parse_err(
-            format!("/{matrix_path} is neither a group nor a dataset"),
-            source,
-        ))
-    }
 
     fn sparse_layout(group: &Group, source: &Path) -> ScioResult<MajorAxis> {
         if let Some(enc) = read_attr_string(group, "encoding-type", source)? {
@@ -447,50 +508,42 @@ mod imp {
         Ok(MajorAxis::Cells)
     }
 
-    fn read_shape_attr(group: &Group, source: &Path) -> ScioResult<(usize, usize)> {
+    fn read_shape_attr(
+        group: &Group,
+        source: &Path,
+        limits: ReadLimits,
+    ) -> ScioResult<(usize, usize)> {
         let attr = group
             .attr("shape")
             .or_else(|_| group.attr("h5sparse_shape"))
-            .map_err(|_| parse_err("missing /X shape attribute", source))?;
-        let shape: Vec<i64> = attr.read_raw().map_err(|e| hdf5_err(e, source))?;
-        if shape.len() != 2 || shape.iter().any(|&d| d < 0) {
-            return Err(parse_err(format!("invalid /X shape {shape:?}"), source));
+            .map_err(|_| parse_err("missing sparse matrix shape attribute", source))?;
+        if attr.space().map_err(|e| hdf5_err(e, source))?.shape() != [2] {
+            return Err(parse_err(
+                "sparse matrix shape must contain two dimensions",
+                source,
+            ));
         }
-        Ok((shape[0] as usize, shape[1] as usize))
-    }
-
-    fn read_sparse_x(
-        group: &Group,
-        strict: bool,
-        source: &Path,
-        report: &mut IngestReport,
-    ) -> ScioResult<SoaCscMatrix> {
-        let layout = sparse_layout(group, source)?;
-        let (n_cells, n_genes) = read_shape_attr(group, source)?;
-        compressed_to_csc(
-            group, "/X", layout, n_cells, n_genes, strict, source, report,
-        )
+        check_read_buffer(2, size_of::<i64>(), limits, source)?;
+        let shape: Vec<i64> = attr.read_raw().map_err(|e| hdf5_err(e, source))?;
+        matrix_dimensions(&shape, true, limits, source)
     }
 
     fn read_dense_x(
         dataset: &Dataset,
+        shape: (usize, usize),
         strict: bool,
         source: &Path,
         report: &mut IngestReport,
+        limits: ReadLimits,
     ) -> ScioResult<SoaCscMatrix> {
-        let shape = dataset.shape();
-        if shape.len() != 2 {
-            return Err(parse_err("dense /X must be 2D", source));
-        }
-        // AnnData dense layout: (cells, genes), stored row-major.
-        let n_cells = shape[0];
-        let n_genes = shape[1];
-        SoaCscMatrix::check_dims(n_cells, n_genes)
-            .map_err(|e| e.with_path(source.to_path_buf()))?;
+        // The checked shape is (cells, genes), stored row-major.
+        let (n_cells, n_genes) = shape;
+        let count = n_cells * n_genes;
+        check_read_buffer(count, size_of::<f32>(), limits, source)?;
         let array: Vec<f32> = dataset.read_raw().map_err(|e| hdf5_err(e, source))?;
-        if array.len() != n_cells * n_genes {
+        if array.len() != count {
             return Err(parse_err(
-                "dense /X element count does not match its shape",
+                "dense matrix element count does not match its shape",
                 source,
             ));
         }

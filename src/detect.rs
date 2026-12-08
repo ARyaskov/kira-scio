@@ -1,10 +1,8 @@
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-use flate2::read::GzDecoder;
-
 use crate::error::{ErrorCode, ScioError, ScioResult};
+use crate::limits::ReadLimits;
+use crate::text_input::TextInput;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -19,6 +17,10 @@ pub enum DetectedFormat {
 }
 
 pub fn detect_input_format(path: &Path) -> ScioResult<DetectedFormat> {
+    detect_with_limits(path, ReadLimits::default())
+}
+
+pub(crate) fn detect_with_limits(path: &Path, limits: ReadLimits) -> ScioResult<DetectedFormat> {
     if path.is_dir() {
         if crate::formats::mtx10x::contains_mtx_dataset(path)? {
             return Ok(DetectedFormat::Mtx10x);
@@ -76,7 +78,7 @@ pub fn detect_input_format(path: &Path) -> ScioResult<DetectedFormat> {
         return Ok(DetectedFormat::DenseTsvCsv);
     }
 
-    sniff_content_or_default(path)
+    sniff_content_or_default(path, limits)
 }
 
 /// BD Rhapsody count tables by file name (lower-cased by the caller).
@@ -91,9 +93,10 @@ fn filename_is_bd_counts(name: &str) -> bool {
         || (name.contains("_molspercell") && (name.contains(".csv") || name.contains(".tsv")))
 }
 
-fn sniff_content_or_default(path: &Path) -> ScioResult<DetectedFormat> {
-    match sniff_first_lines(path, 8) {
+fn sniff_content_or_default(path: &Path, limits: ReadLimits) -> ScioResult<DetectedFormat> {
+    match sniff_first_lines(path, 8, limits) {
         Ok(lines) => Ok(classify_sniffed_lines(&lines)),
+        Err(e) if e.code == ErrorCode::ResourceLimit => Err(e),
         Err(_) => Ok(DetectedFormat::DenseTsvCsv),
     }
 }
@@ -161,30 +164,16 @@ fn classify_sniffed_lines(lines: &[String]) -> DetectedFormat {
     DetectedFormat::DenseTsvCsv
 }
 
-fn sniff_first_lines(path: &Path, max_lines: usize) -> ScioResult<Vec<String>> {
-    let file = File::open(path).map_err(|e| {
-        ScioError::new(ErrorCode::Io, e.to_string())
-            .with_path(path.to_path_buf())
-            .with_source(e)
-    })?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-
-    let reader: Box<dyn Read> = if name.ends_with(".gz") {
-        Box::new(GzDecoder::new(BufReader::with_capacity(8 * 1024, file)))
-    } else {
-        Box::new(file)
-    };
-    let buffered = BufReader::with_capacity(8 * 1024, reader);
+fn sniff_first_lines(path: &Path, max_lines: usize, limits: ReadLimits) -> ScioResult<Vec<String>> {
+    let mut input = TextInput::open(path, limits)?;
+    let mut buffer = Vec::new();
     let mut out = Vec::with_capacity(max_lines);
-    for (i, line) in buffered.lines().take(max_lines).enumerate() {
-        match line {
-            Ok(l) if i == 0 => out.push(crate::normalize::strip_bom(&l).to_string()),
-            Ok(l) => out.push(l),
-            Err(_) => break,
+    for i in 0..max_lines {
+        match input.next_str(&mut buffer) {
+            Ok(Some(line)) if i == 0 => out.push(crate::normalize::strip_bom(line).to_string()),
+            Ok(Some(line)) => out.push(line.to_string()),
+            Err(e) if e.code == ErrorCode::ResourceLimit => return Err(e),
+            Ok(None) | Err(_) => break,
         }
     }
     Ok(out)

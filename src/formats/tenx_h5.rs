@@ -15,22 +15,27 @@ use std::path::Path;
 use crate::error::ScioResult;
 #[cfg(not(feature = "tenx-h5"))]
 use crate::error::{ErrorCode, ScioError};
+use crate::limits::ReadLimits;
 #[cfg(not(feature = "tenx-h5"))]
 use crate::model::ShapeProbe;
 use crate::model::{InputMetadata, SoaCscMatrix};
 
 pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
-    let (md, _) = read_all(path, strict)?;
+    let (md, _) = read_all(path, strict, ReadLimits::default())?;
     Ok(md)
 }
 
 pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
-    let (_, mx) = read_all(path, strict)?;
+    let (_, mx) = read_all(path, strict, ReadLimits::default())?;
     Ok(mx)
 }
 
 #[cfg(not(feature = "tenx-h5"))]
-pub(crate) fn read_all(path: &Path, _strict: bool) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
+pub(crate) fn read_all(
+    path: &Path,
+    _strict: bool,
+    _limits: ReadLimits,
+) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
     Err(ScioError::new(
         ErrorCode::FeatureDisabled,
         "tenx-h5 feature is disabled for this build",
@@ -39,7 +44,7 @@ pub(crate) fn read_all(path: &Path, _strict: bool) -> ScioResult<(InputMetadata,
 }
 
 #[cfg(not(feature = "tenx-h5"))]
-pub(crate) fn read_shape(path: &Path) -> ScioResult<ShapeProbe> {
+pub(crate) fn read_shape(path: &Path, _limits: ReadLimits) -> ScioResult<ShapeProbe> {
     Err(ScioError::new(
         ErrorCode::FeatureDisabled,
         "tenx-h5 feature is disabled for this build",
@@ -56,9 +61,11 @@ mod imp {
 
     use hdf5::{File, Group};
 
+    use super::ReadLimits;
     use crate::error::{ErrorCode, ScioError, ScioResult};
     use crate::formats::hdf5_util::{
-        MajorAxis, compressed_to_csc, hdf5_err, parse_err, read_string_dataset,
+        MajorAxis, check_read_buffer, compressed_to_csc, hdf5_err, matrix_dimensions, parse_err,
+        read_string_dataset, vector_len,
     };
     use crate::formats::mtx10x::{fix_length, log_report};
     use crate::model::{
@@ -73,30 +80,37 @@ mod imp {
             .map_err(|e| ScioError::new(ErrorCode::Io, e.to_string()).with_path(path.to_path_buf()))
     }
 
-    fn read_dims(group: &Group, label: &str, path: &Path) -> ScioResult<(usize, usize)> {
-        let shape: Vec<i64> = group
+    fn read_dims(
+        group: &Group,
+        label: &str,
+        path: &Path,
+        limits: ReadLimits,
+    ) -> ScioResult<(usize, usize)> {
+        let dataset = group
             .dataset("shape")
-            .map_err(|_| parse_err(format!("missing {label}/shape"), path))?
-            .read_raw()
-            .map_err(|e| hdf5_err(e, path))?;
-        if shape.len() != 2 || shape.iter().any(|&d| d < 0) {
-            return Err(parse_err(format!("invalid {label}/shape {shape:?}"), path));
+            .map_err(|_| parse_err(format!("missing {label}/shape"), path))?;
+        if vector_len(&dataset, path)? != 2 {
+            return Err(parse_err(
+                format!("{label}/shape must contain two dimensions"),
+                path,
+            ));
         }
-        // Cell Ranger shape is [n_features, n_barcodes].
-        Ok((shape[1] as usize, shape[0] as usize))
+        check_read_buffer(2, size_of::<i64>(), limits, path)?;
+        let shape: Vec<i64> = dataset.read_raw().map_err(|e| hdf5_err(e, path))?;
+        matrix_dimensions(&shape, false, limits, path)
     }
 
     /// Shape from the `shape` dataset plus feature types; no entries read.
-    pub(crate) fn read_shape(path: &Path) -> ScioResult<ShapeProbe> {
+    pub(crate) fn read_shape(path: &Path, limits: ReadLimits) -> ScioResult<ShapeProbe> {
         let file = open(path)?;
         let (group, label) = locate_matrix_group(&file, path)?;
-        let (n_cells, n_genes) = read_dims(&group, &label, path)?;
+        let (n_cells, n_genes) = read_dims(&group, &label, path, limits)?;
         let feature_types = match group.group("features") {
             Ok(features) if features.link_exists("feature_type") => {
                 let ds = features
                     .dataset("feature_type")
                     .map_err(|_| parse_err(format!("{label}/features/feature_type"), path))?;
-                Some(read_string_dataset(&ds, path)?).filter(|t| t.len() == n_genes)
+                Some(read_string_dataset(&ds, path, limits)?).filter(|t| t.len() == n_genes)
             }
             _ => None,
         };
@@ -107,7 +121,11 @@ mod imp {
         })
     }
 
-    pub(crate) fn read_all(path: &Path, strict: bool) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
+    pub(crate) fn read_all(
+        path: &Path,
+        strict: bool,
+        limits: ReadLimits,
+    ) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
         let file = open(path)?;
         let mut report = IngestReport::default();
 
@@ -116,10 +134,10 @@ mod imp {
             let ds = group
                 .dataset(name)
                 .map_err(|_| parse_err(format!("missing {label}/{name}"), path))?;
-            read_string_dataset(&ds, path)
+            read_string_dataset(&ds, path, limits)
         };
 
-        let (n_cells, n_genes) = read_dims(&group, &label, path)?;
+        let (n_cells, n_genes) = read_dims(&group, &label, path, limits)?;
 
         let mut barcodes: Vec<String> = strings("barcodes")?
             .into_iter()
@@ -135,7 +153,7 @@ mod imp {
                 let ds = features
                     .dataset(name)
                     .map_err(|_| parse_err(format!("missing {label}/features/{name}"), path))?;
-                read_string_dataset(&ds, path)
+                read_string_dataset(&ds, path, limits)
             };
             let ids = read("id")?;
             let names = if features.link_exists("name") {
@@ -212,6 +230,7 @@ mod imp {
             strict,
             path,
             &mut report,
+            limits,
         )?;
         let stats = MatrixStats::from_matrix(&matrix);
         log_report(path, &report);

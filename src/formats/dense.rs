@@ -3,20 +3,18 @@
 //! Auto-detects row-major vs cell-major orientation. Duplicates are kept in
 //! insertion order; a `tracing::warn!` is emitted regardless of strict mode.
 
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-use flate2::read::GzDecoder;
-
 use crate::error::{ErrorCode, ScioError, ScioResult};
+use crate::limits::ReadLimits;
 use crate::model::{
     IngestReport, InputMetadata, MatrixKind, MatrixStats, Provenance, ShapeProbe, SoaCscMatrix,
 };
 use crate::normalize::{normalize_barcode, normalize_gene_id, normalize_gene_symbol, strip_bom};
+use crate::text_input::TextInput;
 
 pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
-    let parsed = parse_dense(path, strict)?;
+    let parsed = parse_dense(path, strict, ReadLimits::default())?;
     Ok(InputMetadata {
         format: "dense_tsv_csv".to_string(),
         n_cells: parsed.barcodes.len(),
@@ -44,15 +42,16 @@ pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
 }
 
 pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
-    Ok(parse_dense(path, strict)?.matrix)
+    Ok(parse_dense(path, strict, ReadLimits::default())?.matrix)
 }
 
 /// Single-pass entry point used by [`Reader::read_all`].
 pub(crate) fn parse_dense_full(
     path: &Path,
     strict: bool,
+    limits: ReadLimits,
 ) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
-    let parsed = parse_dense(path, strict)?;
+    let parsed = parse_dense(path, strict, limits)?;
     let metadata = InputMetadata {
         format: "dense_tsv_csv".to_string(),
         n_cells: parsed.barcodes.len(),
@@ -82,34 +81,30 @@ pub(crate) fn parse_dense_full(
 
 /// Dimensions from the header and the number of data lines, without
 /// parsing values.
-pub(crate) fn read_shape(path: &Path) -> ScioResult<ShapeProbe> {
-    let reader = open_maybe_gz(path)?;
+pub(crate) fn read_shape(path: &Path, limits: ReadLimits) -> ScioResult<ShapeProbe> {
+    let mut input = TextInput::open(path, limits)?;
+    let mut buffer = Vec::new();
     let mut header_fields: Option<(bool, usize)> = None;
     let mut data_lines = 0usize;
-    for (line_no, line) in reader.lines().enumerate() {
-        let line = line?;
-        let line = if line_no == 0 {
-            strip_bom(&line)
-        } else {
-            &line
-        };
+    let mut line_no = 0;
+    while let Some(line) = input.next_str(&mut buffer)? {
+        line_no += 1;
+        let line = if line_no == 1 { strip_bom(line) } else { line };
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.trim().is_empty() || trimmed.trim_start().starts_with('#') {
             continue;
         }
         match header_fields {
             None => {
-                let delim = detect_delimiter(trimmed);
-                let header = split_line(trimmed, delim);
-                let first = header.first().map(|s| s.as_str());
-                let cell_major = first_col_looks_like_cell_header(first);
-                let labelled = cell_major
-                    || first_col_looks_like_gene_header(first)
-                    || first.is_some_and(|s| s.is_empty());
-                let n = header.len().saturating_sub(usize::from(labelled));
-                header_fields = Some((cell_major, n));
+                let header = DenseHeader::parse(trimmed);
+                limits.check_shape(0, header.width, path)?;
+                header_fields = Some((header.cell_major, header.width));
             }
-            Some(_) => data_lines += 1,
+            Some((_, width)) => {
+                data_lines += 1;
+                limits.check_shape(data_lines, width, path)?;
+                limits.check_dense_entries(data_lines, width, path)?;
+            }
         }
     }
     let Some((cell_major, n)) = header_fields else {
@@ -141,7 +136,7 @@ struct ParsedDense {
     cell_major: bool,
 }
 
-fn parse_dense(path: &Path, strict: bool) -> ScioResult<ParsedDense> {
+fn parse_dense(path: &Path, strict: bool, limits: ReadLimits) -> ScioResult<ParsedDense> {
     let mut gene_ids = Vec::<String>::new();
     let mut gene_symbols = Vec::<String>::new();
     let mut barcodes = Vec::<String>::new();
@@ -150,19 +145,21 @@ fn parse_dense(path: &Path, strict: bool) -> ScioResult<ParsedDense> {
 
     let mut report = IngestReport::default();
 
-    let reader = open_maybe_gz(path)?;
+    let mut input = TextInput::open(path, limits)?;
+    let mut buffer = Vec::new();
     let mut header_parsed = false;
     let mut cell_major = false;
     let mut delim = '\t';
 
-    for (line_no, line) in reader.lines().enumerate() {
-        let line = line?;
-        let line = if line_no == 0 {
-            let stripped = strip_bom(&line);
+    let mut line_no = 0;
+    while let Some(line) = input.next_str(&mut buffer)? {
+        line_no += 1;
+        let line = if line_no == 1 {
+            let stripped = strip_bom(line);
             report.bom_stripped |= stripped.len() != line.len();
             stripped
         } else {
-            &line
+            line
         };
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.trim().is_empty() || trimmed.trim_start().starts_with('#') {
@@ -170,47 +167,33 @@ fn parse_dense(path: &Path, strict: bool) -> ScioResult<ParsedDense> {
         }
 
         if !header_parsed {
-            delim = detect_delimiter(trimmed);
-            let header = split_line(trimmed, delim);
-            cell_major = first_col_looks_like_cell_header(header.first().map(|s| s.as_str()));
-
+            let header = DenseHeader::parse(trimmed);
+            delim = header.delimiter;
+            cell_major = header.cell_major;
+            limits.check_shape(0, header.width, path)?;
+            if header.width == 0 {
+                let missing = if cell_major { "genes" } else { "barcodes" };
+                return Err(ScioError::new(
+                    ErrorCode::ParseError,
+                    format!("dense header has no {missing}"),
+                )
+                .with_path(path));
+            }
+            let labels = trimmed
+                .split(delim)
+                .map(str::trim)
+                .skip(usize::from(header.labelled));
             if cell_major {
-                gene_ids.reserve(header.len().saturating_sub(1));
-                gene_symbols.reserve(header.len().saturating_sub(1));
-                for (i, s) in header.iter().enumerate().skip(1) {
-                    let id = normalize_gene_id(s, None, gene_ids.len());
-                    let sym = normalize_gene_symbol(s, None, gene_symbols.len());
-                    gene_ids.push(id);
-                    gene_symbols.push(sym);
-                    let _ = i;
-                }
-                if gene_ids.is_empty() {
-                    return Err(
-                        ScioError::new(ErrorCode::ParseError, "dense header has no genes")
-                            .with_path(path.to_path_buf()),
-                    );
+                gene_ids.reserve(header.width);
+                gene_symbols.reserve(header.width);
+                for (i, label) in labels.enumerate() {
+                    gene_ids.push(normalize_gene_id(label, None, i));
+                    gene_symbols.push(normalize_gene_symbol(label, None, i));
                 }
             } else {
-                // Row-major. First cell: label ("gene"/"feature"), empty
-                // (BD Rhapsody `\tC1\tC2`), or already a barcode.
-                let starts_with_label =
-                    first_col_looks_like_gene_header(header.first().map(|s| s.as_str()));
-                let starts_with_empty = header.first().map(|s| s.is_empty()).unwrap_or(false);
-                let mut raw = if starts_with_label || starts_with_empty {
-                    header.into_iter().skip(1).collect::<Vec<_>>()
-                } else {
-                    header
-                };
-                if raw.is_empty() {
-                    return Err(ScioError::new(
-                        ErrorCode::ParseError,
-                        "dense header has no barcodes",
-                    )
-                    .with_path(path.to_path_buf()));
-                }
-                barcodes.reserve(raw.len());
-                for (i, s) in raw.drain(..).enumerate() {
-                    barcodes.push(normalize_barcode(&s, i));
+                barcodes.reserve(header.width);
+                for (i, label) in labels.enumerate() {
+                    barcodes.push(normalize_barcode(label, i));
                 }
             }
             header_parsed = true;
@@ -218,6 +201,8 @@ fn parse_dense(path: &Path, strict: bool) -> ScioResult<ParsedDense> {
         }
 
         if cell_major {
+            limits.check_shape(barcodes.len() + 1, gene_ids.len(), path)?;
+            limits.check_dense_entries(barcodes.len() + 1, gene_ids.len(), path)?;
             let expected = gene_ids.len() + 1;
             let raw_parts = count_fields(trimmed, delim);
             // Tolerate a missing trailing column (common BD writer quirk).
@@ -226,9 +211,7 @@ fn parse_dense(path: &Path, strict: bool) -> ScioResult<ParsedDense> {
                     ErrorCode::ParseError,
                     format!(
                         "line {}: expected {} columns, got {}",
-                        line_no + 1,
-                        expected,
-                        raw_parts
+                        line_no, expected, raw_parts
                     ),
                 )
                 .with_path(path.to_path_buf()));
@@ -241,7 +224,7 @@ fn parse_dense(path: &Path, strict: bool) -> ScioResult<ParsedDense> {
 
             for g_idx in 0..gene_ids.len() {
                 let token = tokens.next().unwrap_or("");
-                let value = parse_value(token.trim(), path, line_no + 1, g_idx + 2, strict)?;
+                let value = parse_value(token.trim(), path, line_no, g_idx + 2, strict)?;
                 match value {
                     ValueOutcome::Zero => {}
                     ValueOutcome::NonFinite => report.dropped_non_finite += 1,
@@ -249,6 +232,8 @@ fn parse_dense(path: &Path, strict: bool) -> ScioResult<ParsedDense> {
                 }
             }
         } else {
+            limits.check_shape(barcodes.len(), gene_ids.len() + 1, path)?;
+            limits.check_dense_entries(barcodes.len(), gene_ids.len() + 1, path)?;
             let expected = barcodes.len() + 1;
             let raw_parts = count_fields(trimmed, delim);
             if raw_parts + 1 == expected || raw_parts == expected {
@@ -258,9 +243,7 @@ fn parse_dense(path: &Path, strict: bool) -> ScioResult<ParsedDense> {
                     ErrorCode::ParseError,
                     format!(
                         "line {}: expected {} columns, got {}",
-                        line_no + 1,
-                        expected,
-                        raw_parts
+                        line_no, expected, raw_parts
                     ),
                 )
                 .with_path(path.to_path_buf()));
@@ -276,7 +259,7 @@ fn parse_dense(path: &Path, strict: bool) -> ScioResult<ParsedDense> {
 
             for c_idx in 0..barcodes.len() {
                 let token = tokens.next().unwrap_or("");
-                let value = parse_value(token.trim(), path, line_no + 1, c_idx + 2, strict)?;
+                let value = parse_value(token.trim(), path, line_no, c_idx + 2, strict)?;
                 match value {
                     ValueOutcome::Zero => {}
                     ValueOutcome::NonFinite => report.dropped_non_finite += 1,
@@ -296,8 +279,6 @@ fn parse_dense(path: &Path, strict: bool) -> ScioResult<ParsedDense> {
 
     // Coordinates are unique by construction (each gene/cell label maps to
     // its own index even when labels repeat), so no merging happens here.
-    SoaCscMatrix::check_dims(barcodes.len(), gene_ids.len())
-        .map_err(|e| e.with_path(path.to_path_buf()))?;
     let matrix = SoaCscMatrix::from_triplets(
         barcodes.len(),
         gene_ids.len(),
@@ -367,34 +348,37 @@ fn parse_value(
     }
 }
 
-fn open_maybe_gz(path: &Path) -> ScioResult<BufReader<Box<dyn Read>>> {
-    let file = File::open(path).map_err(|e| {
-        ScioError::new(ErrorCode::Io, e.to_string())
-            .with_path(path.to_path_buf())
-            .with_source(e)
-    })?;
-    if path
-        .extension()
-        .and_then(|v| v.to_str())
-        .map(|v| v.eq_ignore_ascii_case("gz"))
-        .unwrap_or(false)
-    {
-        let buffered = BufReader::with_capacity(64 * 1024, file);
-        Ok(BufReader::new(Box::new(GzDecoder::new(buffered))))
-    } else {
-        Ok(BufReader::new(Box::new(file)))
-    }
-}
-
 fn detect_delimiter(line: &str) -> char {
     let commas = line.bytes().filter(|c| *c == b',').count();
     let tabs = line.bytes().filter(|c| *c == b'\t').count();
     if commas > tabs { ',' } else { '\t' }
 }
 
-// NOTE: quoted CSV (`"foo,bar",1,2`) is not handled; in-scope formats never quote.
-fn split_line(line: &str, delim: char) -> Vec<String> {
-    line.split(delim).map(|s| s.trim().to_string()).collect()
+struct DenseHeader {
+    delimiter: char,
+    cell_major: bool,
+    labelled: bool,
+    width: usize,
+}
+
+impl DenseHeader {
+    fn parse(line: &str) -> Self {
+        // These input formats use unquoted fields.
+        let delimiter = detect_delimiter(line);
+        let mut fields = line.split(delimiter);
+        let first = fields.next().map(str::trim);
+        let cell_major = first_col_looks_like_cell_header(first);
+        let labelled = cell_major
+            || first_col_looks_like_gene_header(first)
+            || first.is_some_and(str::is_empty);
+        let width = fields.count() + usize::from(!labelled);
+        Self {
+            delimiter,
+            cell_major,
+            labelled,
+            width,
+        }
+    }
 }
 
 fn count_fields(line: &str, delim: char) -> usize {
