@@ -252,8 +252,8 @@ pub(crate) fn compressed_to_csc(
         }
     }
 
-    let (matrix, merged) = SoaCscMatrix::from_triplets(n_cells, n_genes, triplets);
-    report.merged_duplicates = merged;
+    let matrix = SoaCscMatrix::from_triplets(n_cells, n_genes, triplets, strict, report)
+        .map_err(|e| e.with_path(source))?;
     matrix.validate()?;
     Ok(matrix)
 }

@@ -120,8 +120,14 @@ pub(crate) fn read_mtx(path: &Path, strict: bool) -> ScioResult<(InputMetadata, 
         normalize_barcode_idx,
     )?;
 
-    let (matrix, merged_duplicates) = parsed.into_csc();
-    report.merged_duplicates = merged_duplicates;
+    let matrix = SoaCscMatrix::from_triplets(
+        parsed.n_cells,
+        parsed.n_genes,
+        parsed.triplets,
+        strict,
+        &mut report,
+    )
+    .map_err(|e| e.with_path(&ds.matrix))?;
     matrix.validate()?;
     let stats = MatrixStats::from_matrix(&matrix);
     log_report(&ds.matrix, &report);
@@ -231,6 +237,9 @@ pub(crate) fn log_report(source: &Path, report: &IngestReport) {
     if report.dropped_non_finite > 0 {
         warn!(%path, count = report.dropped_non_finite, "dropped non-finite values");
     }
+    if report.dropped_non_finite_sums > 0 {
+        warn!(%path, count = report.dropped_non_finite_sums, "dropped coordinates with non-finite sums");
+    }
     if report.merged_duplicates > 0 {
         warn!(%path, count = report.merged_duplicates, "duplicate coordinates were summed");
     }
@@ -287,7 +296,7 @@ pub(crate) fn fix_length(
     Ok(Some(mismatch))
 }
 
-/// Intermediate triplet form; `into_csc()` canonicalizes into CSC.
+/// Intermediate triplet form before canonicalization.
 struct ParsedMtx {
     n_genes: usize,
     n_cells: usize,
@@ -304,12 +313,6 @@ impl ParsedMtx {
         for t in &mut self.triplets {
             std::mem::swap(&mut t.0, &mut t.1);
         }
-    }
-
-    /// Returns the canonical matrix and the number of merged duplicate
-    /// coordinates (summed per Matrix Market convention).
-    fn into_csc(self) -> (SoaCscMatrix, usize) {
-        SoaCscMatrix::from_triplets(self.n_cells, self.n_genes, self.triplets)
     }
 }
 

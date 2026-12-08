@@ -56,6 +56,12 @@ impl SoaCscMatrix {
                 "col_ptr must be non-decreasing",
             ));
         }
+        if self.values.iter().any(|&v| !v.is_finite() || v == 0.0) {
+            return Err(ScioError::new(
+                ErrorCode::ValidationError,
+                "CSC values must be finite and nonzero",
+            ));
+        }
         let bound = self.n_genes as u32;
         if self.row_idx.iter().any(|&r| r >= bound) {
             return Err(ScioError::new(
@@ -153,7 +159,9 @@ impl SoaCscMatrix {
                 format!("triplet ({c}, {g}) is outside the {n_cells}x{n_genes} shape"),
             ));
         }
-        Ok(Self::from_triplets(n_cells, n_genes, triplets))
+        let mut report = IngestReport::default();
+        let matrix = Self::from_triplets(n_cells, n_genes, triplets, true, &mut report)?;
+        Ok((matrix, report.merged_duplicates))
     }
 
     /// Builds a canonical CSC matrix from `(col, row, value)` triplets.
@@ -167,7 +175,9 @@ impl SoaCscMatrix {
         n_cells: usize,
         n_genes: usize,
         mut triplets: Vec<(u32, u32, f32)>,
-    ) -> (Self, usize) {
+        strict: bool,
+        report: &mut IngestReport,
+    ) -> ScioResult<Self> {
         // Cell Ranger and SciPy write entries column-major already; skip the
         // sort when the input is in order. Otherwise a stable sort keeps
         // file order for equal coordinates, so summing duplicates is
@@ -179,7 +189,6 @@ impl SoaCscMatrix {
         let mut col_ptr: Vec<u64> = Vec::with_capacity(n_cells + 1);
         let mut row_idx: Vec<u32> = Vec::with_capacity(triplets.len());
         let mut values: Vec<f32> = Vec::with_capacity(triplets.len());
-        let mut merged = 0usize;
 
         col_ptr.push(0);
         let mut cur_col: u32 = 0;
@@ -191,9 +200,25 @@ impl SoaCscMatrix {
                 val += triplets[j].2;
                 j += 1;
             }
-            merged += j - i - 1;
+            report.merged_duplicates += j - i - 1;
+            if !val.is_finite() {
+                // Retry with a wider accumulator; later duplicates may cancel.
+                val = triplets[i..j]
+                    .iter()
+                    .map(|&(_, _, value)| f64::from(value))
+                    .sum::<f64>() as f32;
+                if !val.is_finite() {
+                    if strict {
+                        return Err(ScioError::new(
+                            ErrorCode::ValidationError,
+                            format!("non-finite sum at cell {col}, gene {row}"),
+                        ));
+                    }
+                    report.dropped_non_finite_sums += 1;
+                }
+            }
             i = j;
-            if val == 0.0 {
+            if val == 0.0 || !val.is_finite() {
                 continue;
             }
             while cur_col < col {
@@ -207,16 +232,13 @@ impl SoaCscMatrix {
             col_ptr.push(row_idx.len() as u64);
         }
 
-        (
-            Self {
-                n_cells,
-                n_genes,
-                col_ptr,
-                row_idx,
-                values,
-            },
-            merged,
-        )
+        Ok(Self {
+            n_cells,
+            n_genes,
+            col_ptr,
+            row_idx,
+            values,
+        })
     }
 }
 
@@ -409,6 +431,8 @@ pub struct IngestReport {
     pub dropped_out_of_range: usize,
     /// Entries whose value is NaN or infinite.
     pub dropped_non_finite: usize,
+    /// Coordinates dropped after their duplicate sum could not fit in a finite f32.
+    pub dropped_non_finite_sums: usize,
     /// Explicitly stored zeros in a sparse input; never stored in the
     /// canonical matrix. Always 0 for dense inputs.
     pub explicit_zeros: usize,
@@ -444,6 +468,7 @@ impl IngestReport {
     pub fn is_lossless(&self) -> bool {
         self.dropped_out_of_range == 0
             && self.dropped_non_finite == 0
+            && self.dropped_non_finite_sums == 0
             && self.relabeled_genes.is_none()
             && self.relabeled_barcodes.is_none()
             && self.entry_count_mismatch.is_none()
@@ -561,9 +586,13 @@ pub struct CanonicalData {
 mod tests {
     use super::*;
 
+    fn matrix(cells: usize, genes: usize, triplets: Vec<(u32, u32, f32)>) -> (SoaCscMatrix, usize) {
+        SoaCscMatrix::try_from_triplets(cells, genes, triplets).unwrap()
+    }
+
     #[test]
     fn from_triplets_sums_duplicates_and_sorts_rows() {
-        let (m, merged) = SoaCscMatrix::from_triplets(
+        let (m, merged) = matrix(
             2,
             3,
             vec![(1, 2, 1.0), (0, 1, 2.0), (0, 1, 3.0), (0, 0, 4.0)],
@@ -577,7 +606,7 @@ mod tests {
 
     #[test]
     fn from_triplets_drops_entries_that_cancel_to_zero() {
-        let (m, merged) = SoaCscMatrix::from_triplets(1, 1, vec![(0, 0, 2.0), (0, 0, -2.0)]);
+        let (m, merged) = matrix(1, 1, vec![(0, 0, 2.0), (0, 0, -2.0)]);
         assert_eq!(merged, 1);
         assert!(m.values.is_empty());
         assert_eq!(m.col_ptr, vec![0, 0]);
@@ -586,10 +615,10 @@ mod tests {
 
     #[test]
     fn from_triplets_handles_empty_and_trailing_empty_columns() {
-        let (m, _) = SoaCscMatrix::from_triplets(3, 2, vec![(0, 1, 1.0)]);
+        let (m, _) = matrix(3, 2, vec![(0, 1, 1.0)]);
         assert_eq!(m.col_ptr, vec![0, 1, 1, 1]);
         m.validate().unwrap();
-        let (e, _) = SoaCscMatrix::from_triplets(0, 0, vec![]);
+        let (e, _) = matrix(0, 0, vec![]);
         assert_eq!(e.col_ptr, vec![0]);
         e.validate().unwrap();
     }
@@ -636,7 +665,7 @@ mod tests {
     #[test]
     fn retain_genes_renumbers_rows_and_keeps_canonical_form() {
         // 2 cells x 4 genes; keep genes 1 and 3.
-        let (m, _) = SoaCscMatrix::from_triplets(
+        let (m, _) = matrix(
             2,
             4,
             vec![
@@ -720,7 +749,7 @@ mod tests {
 
     #[test]
     fn stats_from_matrix() {
-        let (m, _) = SoaCscMatrix::from_triplets(2, 2, vec![(0, 0, 3.0), (1, 1, 1.0)]);
+        let (m, _) = matrix(2, 2, vec![(0, 0, 3.0), (1, 1, 1.0)]);
         let s = MatrixStats::from_matrix(&m);
         assert_eq!(s.nnz, 2);
         assert_eq!(s.total_counts, 4.0);
@@ -729,7 +758,7 @@ mod tests {
         assert_eq!(s.sparsity, 0.5);
         assert!(s.is_integer);
         assert!(!s.has_negative);
-        let empty = MatrixStats::from_matrix(&SoaCscMatrix::from_triplets(0, 5, vec![]).0);
+        let empty = MatrixStats::from_matrix(&matrix(0, 5, vec![]).0);
         assert_eq!(empty.sparsity, 1.0);
         assert_eq!(empty.min_count, 0.0);
         assert!(empty.is_integer);
@@ -738,11 +767,11 @@ mod tests {
 
     #[test]
     fn stats_flag_non_integer_and_negative_values() {
-        let (m, _) = SoaCscMatrix::from_triplets(1, 2, vec![(0, 0, 1.5), (0, 1, 2.0)]);
+        let (m, _) = matrix(1, 2, vec![(0, 0, 1.5), (0, 1, 2.0)]);
         let s = MatrixStats::from_matrix(&m);
         assert!(!s.is_integer);
         assert!(!s.has_negative);
-        let (m, _) = SoaCscMatrix::from_triplets(1, 2, vec![(0, 0, -1.0), (0, 1, 2.0)]);
+        let (m, _) = matrix(1, 2, vec![(0, 0, -1.0), (0, 1, 2.0)]);
         let s = MatrixStats::from_matrix(&m);
         assert!(s.is_integer);
         assert!(s.has_negative);
@@ -751,7 +780,7 @@ mod tests {
     #[test]
     fn marginals_on_a_small_matrix() {
         // 3 cells x 3 genes; cell 2 is empty.
-        let (m, _) = SoaCscMatrix::from_triplets(
+        let (m, _) = matrix(
             3,
             3,
             vec![(0, 0, 5.0), (0, 2, 1.0), (1, 1, 3.0), (1, 2, 2.0)],
@@ -775,7 +804,7 @@ mod tests {
         // One cell with 60 genes: 59 ones and a single 41 -> top 50 = 41 + 49.
         let mut triplets: Vec<(u32, u32, f32)> = (0..59).map(|g| (0, g, 1.0)).collect();
         triplets.push((0, 59, 41.0));
-        let (m, _) = SoaCscMatrix::from_triplets(1, 60, triplets);
+        let (m, _) = matrix(1, 60, triplets);
         let mg = Marginals::from_matrix(&m);
         assert_eq!(mg.cell_total_counts, vec![100.0]);
         assert_eq!(mg.cell_n_features, vec![60]);

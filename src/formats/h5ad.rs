@@ -516,7 +516,8 @@ mod imp {
                 triplets.push((cell as u32, gene as u32, v));
             }
         }
-        let (matrix, _merged) = SoaCscMatrix::from_triplets(n_cells, n_genes, triplets);
+        let matrix = SoaCscMatrix::from_triplets(n_cells, n_genes, triplets, strict, report)
+            .map_err(|e| e.with_path(source))?;
         matrix.validate()?;
         Ok(matrix)
     }

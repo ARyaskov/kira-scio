@@ -89,6 +89,7 @@ let reader = Reader::with_options("/path/to/input", ReaderOptions {
 | MTX header entry count ≠ entries found (truncation) | error | accepted, recorded |
 | Label vector length ≠ matrix dimension | error | resized with synthesized labels, recorded |
 | Duplicate coordinates | summed, counted | summed, counted |
+| Duplicate sum cannot fit in a finite `f32` | error | coordinate dropped, counted |
 | Explicit zeros in a sparse input | dropped, counted | dropped, counted |
 | Duplicate gene ids / barcodes | kept as separate rows/columns, listed | same |
 | UTF-8 BOM on a text file | stripped, flagged | same |

@@ -363,3 +363,36 @@ fn explicit_matrix_path_wins_over_other_files_with_the_same_prefix() {
         assert_eq!(data.metadata.provenance.source_path, *path);
     }
 }
+
+#[test]
+fn duplicate_sum_overflow_obeys_strictness_and_preserves_other_coordinates() {
+    let dir = dataset(
+        "duplicate_overflow",
+        "%%MatrixMarket matrix coordinate real general\n2 2 3\n1 1 3e38\n1 1 3e38\n2 2 7\n",
+    );
+    let err = Reader::new(&dir).read_all().unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError);
+    assert_eq!(err.path, Some(dir.join("matrix.mtx")));
+
+    let data = Reader::with_options(&dir, ReaderOptions::default())
+        .read_all()
+        .unwrap();
+    assert_eq!(data.matrix.col_ptr, [0, 0, 1]);
+    assert_eq!(data.matrix.row_idx, [1]);
+    assert_eq!(data.matrix.values, [7.0]);
+    assert_eq!(data.metadata.stats.total_counts, 7.0);
+    assert_eq!(data.metadata.report.merged_duplicates, 1);
+    assert_eq!(data.metadata.report.dropped_non_finite_sums, 1);
+    assert!(!data.metadata.report.is_lossless());
+}
+
+#[test]
+fn duplicate_sum_can_recover_from_intermediate_overflow() {
+    let dir = dataset(
+        "duplicate_overflow_cancellation",
+        "%%MatrixMarket matrix coordinate real general\n2 2 3\n1 1 3e38\n1 1 3e38\n1 1 -3e38\n",
+    );
+    let data = Reader::new(&dir).read_all().unwrap();
+    assert_eq!(data.matrix.values, [3e38_f32]);
+    assert!(data.metadata.report.is_lossless());
+}

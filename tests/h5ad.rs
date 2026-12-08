@@ -288,3 +288,27 @@ fn provenance_records_dialect_and_matrix_source() {
         Some("layers/counts")
     );
 }
+
+#[test]
+fn csr_duplicate_sum_overflow_is_reported() {
+    let dir = common::temp_dir("csr_overflow");
+    let path = dir.join("overflow.h5ad");
+    std::fs::copy(fixture("messy"), &path).unwrap();
+    {
+        let file = hdf5::File::open_rw(&path).unwrap();
+        file.dataset("X/data")
+            .unwrap()
+            .write_raw(&[1.0_f32, f32::MAX, 0.0, f32::MAX, 3.0])
+            .unwrap();
+    }
+
+    let err = Reader::new(&path).read_matrix().unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError);
+    assert_eq!(err.path.as_deref(), Some(path.as_path()));
+
+    let data = Reader::with_options(&path, lenient()).read_all().unwrap();
+    assert_eq!(data.matrix.col_ptr, [0, 1, 2]);
+    assert_eq!(data.matrix.row_idx, [2, 1]);
+    assert_eq!(data.matrix.values, [1.0, 3.0]);
+    assert_eq!(data.metadata.report.dropped_non_finite_sums, 1);
+}

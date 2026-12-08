@@ -298,8 +298,14 @@ fn parse_dense(path: &Path, strict: bool) -> ScioResult<ParsedDense> {
     // its own index even when labels repeat), so no merging happens here.
     SoaCscMatrix::check_dims(barcodes.len(), gene_ids.len())
         .map_err(|e| e.with_path(path.to_path_buf()))?;
-    let (matrix, merged) = SoaCscMatrix::from_triplets(barcodes.len(), gene_ids.len(), triplets);
-    report.merged_duplicates = merged;
+    let matrix = SoaCscMatrix::from_triplets(
+        barcodes.len(),
+        gene_ids.len(),
+        triplets,
+        strict,
+        &mut report,
+    )
+    .map_err(|e| e.with_path(path))?;
     matrix.validate()?;
     let stats = MatrixStats::from_matrix(&matrix);
     crate::formats::mtx10x::log_report(path, &report);
