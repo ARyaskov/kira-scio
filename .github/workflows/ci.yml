@@ -91,9 +91,11 @@ jobs:
       - run: pip install anndata h5py numpy scipy
       - name: Regenerate and compare structure
         run: |
-          python tests/fixtures/h5ad/generate.py /tmp/h5ad
-          python tests/fixtures/tenx_h5/generate.py /tmp/tenx
-          python - <<'PY'
+          fixtures=$(mktemp -d "$RUNNER_TEMP/fixtures.XXXXXX")
+          mkdir "$fixtures/h5ad" "$fixtures/tenx_h5"
+          python tests/fixtures/h5ad/generate.py "$fixtures/h5ad"
+          python tests/fixtures/tenx_h5/generate.py "$fixtures/tenx_h5"
+          python - "$fixtures" <<'PY'
           import h5py, pathlib, sys
           def layout(p):
               out = []
@@ -105,9 +107,9 @@ jobs:
                   f.visititems(visit)
               return sorted(out)
           bad = 0
-          for committed, fresh in [("tests/fixtures/h5ad", "/tmp/h5ad"), ("tests/fixtures/tenx_h5", "/tmp/tenx")]:
-              for p in sorted(pathlib.Path(committed).glob("*.h5*")):
-                  q = pathlib.Path(fresh) / p.name
+          for kind in ("h5ad", "tenx_h5"):
+              for p in sorted((pathlib.Path("tests/fixtures") / kind).glob("*.h5*")):
+                  q = pathlib.Path(sys.argv[1]) / kind / p.name
                   if not q.exists() or layout(p) != layout(q):
                       print("fixture drift:", p); bad += 1
           sys.exit(1 if bad else 0)
