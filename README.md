@@ -196,7 +196,37 @@ cargo clippy --all-features --all-targets -- -D warnings
 cargo run --release --example mtx_throughput   # synthetic 10x MTX, prints MB/s for read_all
 ```
 
-Integration tests write only under a per-test scratch directory that is removed on drop (`tests/common`). Property tests (`tests/proptest_csc.rs`) check the canonical-CSC invariants against a dense reference. CI runs fmt, clippy and the test matrix on Linux and macOS, and verifies that the committed HDF5 fixtures match what `generate.py` produces.
+Integration tests write only under a per-test scratch directory that is removed
+on drop. Cross-format tests check CSC coordinates, feature filtering and QC
+against fixed expected results. Property tests include fractional MTX counts
+checked against exact integer sums. The CI workflow covers Linux and macOS,
+formatting, lint, and HDF5 fixture structure. The MSRV workflow takes the
+minimum Rust version from `Cargo.toml` and runs the default and all-feature
+test suites with that toolchain.
+
+### Ingestion benchmarks
+
+`ingest_bench` generates equivalent inputs in sorted MTX, shuffled MTX,
+gzip-compressed MTX, 10x HDF5, and sparse and dense H5AD. The HDF5 fixtures
+are generated when their corresponding Cargo features are enabled.
+
+```bash
+cargo build --release --example ingest_bench --all-features
+bench=target/release/examples/ingest_bench
+"$bench" generate target/ingest-cases
+for input in mtx-sorted mtx-unsorted mtx-gzip tenx.h5 csr.h5ad dense.h5ad; do
+  "$bench" measure "target/ingest-cases/$input"
+done
+```
+
+The default workload is 2,000 cells, 4,000 genes and 256 nonzero entries per
+cell. To change it, pass all three dimensions to both commands. Generation
+requires a new destination directory. Each measurement times one
+`Reader::read_all()` call, then checks every stored coordinate, value and
+cell total against the workload. On Linux it also reports peak process RSS
+in KiB. On macOS, use `/usr/bin/time -l` for peak memory. Compare multiple
+fresh processes with the same fixtures, release profile and page-cache
+conditions.
 
 ## Notes
 

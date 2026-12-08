@@ -143,6 +143,30 @@ proptest! {
     }
 
     #[test]
+    fn fractional_mtx_matches_an_exact_integer_oracle((n_cells, n_genes, t) in triplets()) {
+        // Quarter units are exactly representable in f32 at the generated scale.
+        let mut expected = BTreeMap::<(u32, u32), i32>::new();
+        let values: Vec<_> = t.into_iter().map(|(cell, gene, units)| {
+            *expected.entry((cell, gene)).or_default() += units as i32;
+            (cell, gene, units / 4.0)
+        }).collect();
+        expected.retain(|_, units| *units != 0);
+        let dir = common::temp_dir("prop_mtx_fractional");
+        write_mtx(&dir, n_cells, n_genes, &values);
+        let matrix = Reader::new(&dir).read_matrix().unwrap();
+        let mut observed = BTreeMap::new();
+        for (cell, offsets) in matrix.col_ptr().windows(2).enumerate() {
+            for i in offsets[0] as usize..offsets[1] as usize {
+                observed.insert((cell as u32, matrix.row_idx()[i]), matrix.values()[i]);
+            }
+        }
+        let expected: BTreeMap<_, _> = expected.into_iter()
+            .map(|(coordinate, units)| (coordinate, units as f32 / 4.0))
+            .collect();
+        prop_assert_eq!(observed, expected);
+    }
+
+    #[test]
     fn mtx_round_trip_matches_in_memory_builder((n_cells, n_genes, t) in triplets()) {
         let dir = common::temp_dir("prop_mtx");
         write_mtx(&dir, n_cells, n_genes, &t);

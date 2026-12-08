@@ -1,0 +1,35 @@
+name: MSRV
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  msrv:
+    name: Test minimum supported Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install HDF5
+        run: sudo apt-get update && sudo apt-get install -y libhdf5-dev
+      - name: Test with the Rust version declared in Cargo.toml
+        run: |
+          msrv="$(python3 - <<'PY'
+          import tomllib
+
+          with open("Cargo.toml", "rb") as manifest:
+              version = tomllib.load(manifest)["package"]["rust-version"]
+          print(version + ".0" if version.count(".") == 1 else version)
+          PY
+          )"
+          rustup toolchain install "$msrv" --profile minimal
+          rustc "+$msrv" --version
+          cargo "+$msrv" test --no-default-features
+          cargo "+$msrv" test --all-features
