@@ -138,10 +138,13 @@ impl Reader {
 
     /// `(n_cells, n_genes)` of the matrix `read_all` would return, obtained
     /// from headers, label files and shape metadata without parsing matrix
-    /// entries. Honors the feature-type filter and MTX transposition.
+    /// entries. Honors MTX transposition and the feature-type filter. Invalid
+    /// declared feature types are rejected in strict mode.
     pub fn read_shape(&self) -> ScioResult<(usize, usize)> {
         let probe = match self.detected_format()? {
-            DetectedFormat::Mtx10x => crate::formats::mtx10x::read_shape(&self.input, self.limits)?,
+            DetectedFormat::Mtx10x => {
+                crate::formats::mtx10x::read_shape(&self.input, self.options.strict, self.limits)?
+            }
             DetectedFormat::BdRhapsodyWta => {
                 crate::formats::bd_rhapsody::read_shape(&self.input, self.limits)?
             }
@@ -151,10 +154,11 @@ impl Reader {
             DetectedFormat::H5ad => crate::formats::h5ad::read_shape(
                 &self.input,
                 &self.options.h5ad_source,
+                self.options.strict,
                 self.limits,
             )?,
             DetectedFormat::TenxH5 => {
-                crate::formats::tenx_h5::read_shape(&self.input, self.limits)?
+                crate::formats::tenx_h5::read_shape(&self.input, self.options.strict, self.limits)?
             }
             DetectedFormat::Loom => crate::formats::loom::read_shape(&self.input)?,
         };
@@ -289,6 +293,7 @@ impl Reader {
             return Ok(());
         }
         let Some(types) = metadata.feature_types.as_ref() else {
+            metadata.report.feature_type_filter_skipped = true;
             return Ok(());
         };
         let keep: Vec<bool> = types

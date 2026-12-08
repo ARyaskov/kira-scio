@@ -432,8 +432,8 @@ pub struct CountMismatch {
 ///
 /// The rules are the same for every format:
 ///
-/// * **Lossy repairs** (`dropped_*`, `entry_count_mismatch`, `relabeled_*`)
-///   are errors in strict mode and are only recorded in lenient mode.
+/// * **Lossy repairs** (`dropped_*`, `entry_count_mismatch`, `relabeled_*`,
+///   `invalid_feature_types`) are errors in strict mode and are recorded in lenient mode.
 /// * **Lossless normalizations** (`merged_duplicates`, `explicit_zeros`,
 ///   `duplicate_*` labels, `bom_stripped`) are recorded in both modes.
 /// * Structural corruption (inconsistent index arrays, unreadable headers)
@@ -462,6 +462,8 @@ pub struct IngestReport {
     /// Gene label vector length disagreed with the matrix and was resized
     /// with synthesized labels.
     pub relabeled_genes: Option<CountMismatch>,
+    /// The gene symbol vector was resized to the matrix's gene axis.
+    pub relabeled_gene_symbols: Option<CountMismatch>,
     /// Barcode vector length disagreed with the matrix and was resized with
     /// synthesized labels.
     pub relabeled_barcodes: Option<CountMismatch>,
@@ -477,6 +479,11 @@ pub struct IngestReport {
     /// a requested selection, not a repair, so it affects neither
     /// [`Self::is_lossless`] nor [`Self::is_clean`].
     pub excluded_features: usize,
+    /// Why a declared feature type column was discarded in lenient mode.
+    pub invalid_feature_types: Option<String>,
+    /// A feature type filter was requested but no usable column was available.
+    /// When set, `invalid_feature_types` is `None` for an undeclared column.
+    pub feature_type_filter_skipped: bool,
 }
 
 impl IngestReport {
@@ -487,8 +494,10 @@ impl IngestReport {
             && self.dropped_non_finite == 0
             && self.dropped_non_finite_sums == 0
             && self.relabeled_genes.is_none()
+            && self.relabeled_gene_symbols.is_none()
             && self.relabeled_barcodes.is_none()
             && self.entry_count_mismatch.is_none()
+            && self.invalid_feature_types.is_none()
     }
 
     /// True when the report has nothing to say at all.
@@ -500,6 +509,7 @@ impl IngestReport {
             && self.duplicate_barcodes.is_empty()
             && !self.bom_stripped
             && !self.transposed
+            && !self.feature_type_filter_skipped
     }
 }
 

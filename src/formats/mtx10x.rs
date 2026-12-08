@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use rustc_hash::FxHashSet;
 use tracing::warn;
 
+use super::checked_feature_types;
 use crate::error::{ErrorCode, ScioError, ScioResult};
 use crate::limits::{ReadLimits, check_limit};
 use crate::model::{
@@ -63,17 +64,15 @@ pub(crate) fn read_mtx(
     let mut parsed = parse_matrix_market(&ds.matrix, strict, limits)?;
     let mut report = std::mem::take(&mut parsed.report);
 
-    let (mut gene_ids, mut gene_symbols, feature_types) =
-        if let Some(features_path) = ds.features.as_ref() {
-            parse_features(features_path, strict, &mut report, limits)?
-        } else if let Some(genes_path) = ds.genes.as_ref() {
-            parse_features(genes_path, strict, &mut report, limits)?
-        } else {
-            let synth: Vec<String> = (0..parsed.n_genes)
-                .map(|i| normalize_gene_id("", None, i))
-                .collect();
-            (synth.clone(), synth, None)
-        };
+    let features_path = ds.features.as_deref().or(ds.genes.as_deref());
+    let (mut gene_ids, mut gene_symbols, feature_types) = if let Some(path) = features_path {
+        parse_features(path, strict, &mut report, limits)?
+    } else {
+        let synth: Vec<String> = (0..parsed.n_genes)
+            .map(|i| normalize_gene_id("", None, i))
+            .collect();
+        (synth.clone(), synth, None)
+    };
     let mut barcodes = if let Some(path) = ds.barcodes.as_ref() {
         parse_barcodes(path, &mut report, limits)?
     } else {
@@ -93,9 +92,6 @@ pub(crate) fn read_mtx(
         report.transposed = true;
     }
 
-    // A type column shorter than the matrix cannot be trusted for filtering.
-    let feature_types = feature_types.filter(|t| t.len() == parsed.n_genes);
-
     report.relabeled_genes = fix_length(
         &mut gene_ids,
         parsed.n_genes,
@@ -105,7 +101,7 @@ pub(crate) fn read_mtx(
         |i| normalize_gene_id("", None, i),
     )?;
     // Symbols come from the same file as ids, so they share the mismatch.
-    fix_length(
+    report.relabeled_gene_symbols = fix_length(
         &mut gene_symbols,
         parsed.n_genes,
         strict,
@@ -120,6 +116,14 @@ pub(crate) fn read_mtx(
         "barcode",
         &ds.matrix,
         normalize_barcode_idx,
+    )?;
+
+    let feature_types = checked_feature_types(
+        Ok(feature_types),
+        parsed.n_genes,
+        strict,
+        features_path.unwrap_or(&ds.matrix),
+        &mut report,
     )?;
 
     let matrix = SoaCscMatrix::from_triplets(
@@ -166,7 +170,7 @@ pub(crate) fn read_mtx(
 
 /// Dimensions from the Matrix Market header plus the label files, applying
 /// the same transposition rule as [`read_mtx`], without reading entries.
-pub(crate) fn read_shape(path: &Path, limits: ReadLimits) -> ScioResult<ShapeProbe> {
+pub(crate) fn read_shape(path: &Path, strict: bool, limits: ReadLimits) -> ScioResult<ShapeProbe> {
     let ds = discover(path)?;
     let mut input = TextInput::open(&ds.matrix, limits)?;
     let mut buffer = Vec::new();
@@ -220,7 +224,13 @@ pub(crate) fn read_shape(path: &Path, limits: ReadLimits) -> ScioResult<ShapePro
             std::mem::swap(&mut n_genes, &mut n_cells);
         }
     }
-    let feature_types = feature_types.filter(|t| t.len() == n_genes);
+    let feature_types = checked_feature_types(
+        Ok(feature_types),
+        n_genes,
+        strict,
+        features_path.map(PathBuf::as_path).unwrap_or(&ds.matrix),
+        &mut scratch,
+    )?;
     Ok(ShapeProbe {
         n_cells,
         n_genes,
@@ -252,6 +262,11 @@ pub(crate) fn log_report(source: &Path, report: &IngestReport) {
     }
     if let Some(m) = report.relabeled_genes {
         warn!(%path, expected = m.expected, found = m.found, "gene label count resized to matrix");
+    }
+    if let Some(m) = report.relabeled_gene_symbols
+        && Some(m) != report.relabeled_genes
+    {
+        warn!(%path, expected = m.expected, found = m.found, "gene symbol count resized to matrix");
     }
     if let Some(m) = report.relabeled_barcodes {
         warn!(%path, expected = m.expected, found = m.found, "barcode count resized to matrix");
@@ -644,14 +659,14 @@ fn parse_features(
         let mut it = t.splitn(4, '\t');
         let id = it.next().unwrap_or("").trim();
         let sym = it.next().map(|s| s.trim());
-        let ty = it.next().map(|s| s.trim()).unwrap_or("");
+        let ty = it.next().map(str::trim);
         if sym.is_none() {
             single_column_row.get_or_insert(line_no);
         }
-        saw_type_column |= !ty.is_empty();
+        saw_type_column |= ty.is_some();
         ids.push(normalize_gene_id(id, sym, ids.len()));
         symbols.push(normalize_gene_symbol(id, sym, symbols.len()));
-        types.push(ty.to_string());
+        types.push(ty.unwrap_or_default().to_string());
     }
 
     // Strict-mode: a single-column genes.tsv row is treated as malformed.

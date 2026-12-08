@@ -58,6 +58,7 @@ pub(crate) fn read_all(
 pub(crate) fn read_shape(
     path: &Path,
     _source: &H5adSource,
+    _strict: bool,
     _limits: ReadLimits,
 ) -> ScioResult<ShapeProbe> {
     Err(ScioError::new(
@@ -80,15 +81,19 @@ mod imp {
     use super::ReadLimits;
     use crate::api::H5adSource;
     use crate::error::{ErrorCode, ScioError, ScioResult};
+    use crate::formats::checked_feature_types;
     use crate::formats::hdf5_util::{
         MajorAxis, check_read_buffer, compressed_to_csc, hdf5_err, matrix_dimensions, parse_err,
         read_attr_string, read_bool_dataset, read_label_vector, read_string_dataset,
     };
+    use crate::formats::mtx10x::{fix_length, log_report};
     use crate::limits::check_limit;
     use crate::model::{
         IngestReport, InputMetadata, MatrixKind, MatrixStats, Provenance, ShapeProbe, SoaCscMatrix,
     };
-    use crate::normalize::{normalize_barcode, normalize_gene_id, normalize_gene_symbol};
+    use crate::normalize::{
+        normalize_barcode, normalize_gene_id, normalize_gene_symbol, synth_barcode, synth_gene,
+    };
 
     /// Matrix location and the var group labelling its gene axis.
     fn matrix_and_var_paths(which: &H5adSource) -> (String, &'static str) {
@@ -162,20 +167,19 @@ mod imp {
     pub(crate) fn read_shape(
         path: &Path,
         which: &H5adSource,
+        strict: bool,
         limits: ReadLimits,
     ) -> ScioResult<ShapeProbe> {
         let file = open(path)?;
         let (matrix_path, var_path) = matrix_and_var_paths(which);
         let (n_cells, n_genes) =
             MatrixInput::open(&file, &matrix_path, path)?.shape(path, limits)?;
-        let feature_types = read_var_column(
-            &file,
-            var_path,
-            FEATURE_TYPE_COLUMNS,
+        let feature_types = checked_feature_types(
+            read_feature_types(&file, var_path, path, limits),
             n_genes,
-            false,
+            strict,
             path,
-            limits,
+            &mut IngestReport::default(),
         )?;
         Ok(ShapeProbe {
             n_cells,
@@ -212,48 +216,50 @@ mod imp {
         let input = MatrixInput::open(&file, &matrix_path, path)?;
         let (n_cells, n_genes) = input.shape(path, limits)?;
 
-        let barcodes = read_index(&file, "obs", BARCODE_FALLBACKS, path, limits)?
+        let mut barcodes = read_index(&file, "obs", BARCODE_FALLBACKS, path, limits)?
             .into_iter()
             .enumerate()
             .map(|(i, b)| normalize_barcode(&b, i))
             .collect::<Vec<_>>();
-        let gene_raw_ids = read_index(&file, var_path, GENE_ID_FALLBACKS, path, limits)?;
-        let gene_symbols_raw = read_var_column(
-            &file,
-            var_path,
-            GENE_SYMBOL_COLUMNS,
-            gene_raw_ids.len(),
+        report.relabeled_barcodes = fix_length(
+            &mut barcodes,
+            n_cells,
             strict,
+            "barcode",
             path,
-            limits,
-        )?;
-        let feature_types = read_var_column(
-            &file,
-            var_path,
-            FEATURE_TYPE_COLUMNS,
-            gene_raw_ids.len(),
-            strict,
-            path,
-            limits,
+            synth_barcode,
         )?;
 
-        let gene_ids = gene_raw_ids
+        let mut gene_ids = read_index(&file, var_path, GENE_ID_FALLBACKS, path, limits)?
             .iter()
             .enumerate()
             .map(|(i, g)| normalize_gene_id(g, None, i))
             .collect::<Vec<_>>();
-        let gene_symbols = match gene_symbols_raw {
-            Some(syms) => syms
-                .iter()
-                .enumerate()
-                .map(|(i, s)| normalize_gene_symbol(&gene_raw_ids[i], Some(s), i))
-                .collect(),
-            None => gene_raw_ids
-                .iter()
-                .enumerate()
-                .map(|(i, g)| normalize_gene_symbol(g, None, i))
-                .collect(),
+        report.relabeled_genes =
+            fix_length(&mut gene_ids, n_genes, strict, "gene", path, synth_gene)?;
+
+        let gene_symbols = match read_gene_symbols(&file, var_path, strict, path, limits)? {
+            Some(symbols) => {
+                let mut symbols = symbols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| normalize_gene_symbol("", Some(s), i))
+                    .collect::<Vec<_>>();
+                report.relabeled_gene_symbols =
+                    fix_length(&mut symbols, n_genes, strict, "gene symbol", path, |i| {
+                        gene_ids[i].clone()
+                    })?;
+                symbols
+            }
+            None => gene_ids.clone(),
         };
+        let feature_types = checked_feature_types(
+            read_feature_types(&file, var_path, path, limits),
+            n_genes,
+            strict,
+            path,
+            &mut report,
+        )?;
 
         let matrix = match input {
             MatrixInput::Sparse(group) => compressed_to_csc(
@@ -276,21 +282,8 @@ mod imp {
                 limits,
             )?,
         };
-        if matrix.n_cells != barcodes.len() || matrix.n_genes != gene_ids.len() {
-            return Err(ScioError::new(
-                ErrorCode::DimensionMismatch,
-                format!(
-                    "h5ad metadata/matrix mismatch: barcodes={} genes={} matrix={}x{}",
-                    barcodes.len(),
-                    gene_ids.len(),
-                    matrix.n_cells,
-                    matrix.n_genes
-                ),
-            )
-            .with_path(path.to_path_buf()));
-        }
         let stats = MatrixStats::from_matrix(&matrix);
-        crate::formats::mtx10x::log_report(path, &report);
+        log_report(path, &report);
         let metadata = InputMetadata {
             format: "h5ad".to_string(),
             n_cells: matrix.n_cells,
@@ -439,14 +432,27 @@ mod imp {
         ))
     }
 
-    /// Reads the first present `var` string column among `candidates`. A
-    /// column that exists but cannot be read or has the wrong length is an
-    /// error in strict mode and is skipped with a warning otherwise.
-    fn read_var_column(
+    fn read_feature_types(
         file: &File,
         var_path: &str,
-        candidates: &[&str],
-        n_genes: usize,
+        source: &Path,
+        limits: ReadLimits,
+    ) -> ScioResult<Option<Vec<String>>> {
+        let Ok(var) = file.group(var_path) else {
+            return Ok(None);
+        };
+        FEATURE_TYPE_COLUMNS
+            .iter()
+            .find(|col| var.link_exists(col))
+            .map(|col| read_string_column(&var, col, source, limits))
+            .transpose()
+    }
+
+    /// Reads the first usable symbol column. Unreadable optional columns in
+    /// lenient mode can fall back to another symbol column or the gene IDs.
+    fn read_gene_symbols(
+        file: &File,
+        var_path: &str,
         strict: bool,
         source: &Path,
         limits: ReadLimits,
@@ -454,21 +460,11 @@ mod imp {
         let Ok(var) = file.group(var_path) else {
             return Ok(None);
         };
-        for col in candidates {
+        for col in GENE_SYMBOL_COLUMNS {
             if !var.link_exists(col) {
                 continue;
             }
-            let outcome = read_string_column(&var, col, source, limits).and_then(|values| {
-                if values.len() == n_genes {
-                    Ok(values)
-                } else {
-                    Err(parse_err(
-                        format!("var/{col} has {} entries, expected {n_genes}", values.len()),
-                        source,
-                    ))
-                }
-            });
-            match outcome {
+            match read_string_column(&var, col, source, limits) {
                 Ok(values) => return Ok(Some(values)),
                 Err(err) if strict || err.code == ErrorCode::ResourceLimit => return Err(err),
                 Err(err) => {

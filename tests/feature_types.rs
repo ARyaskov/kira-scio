@@ -129,6 +129,9 @@ fn two_column_features_have_no_types_and_filters_are_no_ops() {
     assert_eq!(data.metadata.feature_types, None);
     assert_eq!(data.metadata.n_genes, 2);
     assert_eq!(data.metadata.report.excluded_features, 0);
+    assert!(data.metadata.report.feature_type_filter_skipped);
+    assert_eq!(data.metadata.report.invalid_feature_types, None);
+    assert!(data.metadata.report.is_lossless());
 }
 
 #[test]
@@ -141,4 +144,39 @@ fn dense_inputs_carry_no_feature_types() {
         .unwrap();
     assert_eq!(data.metadata.feature_types, None);
     assert_eq!(data.metadata.n_genes, 1);
+}
+
+#[test]
+fn partially_declared_mtx_feature_types_follow_strictness() {
+    let dir = multimodal("partial_types");
+    write(
+        &dir.join("features.tsv"),
+        "ENSG1\tCD3E\tGene Expression\nENSG2\tCD4\nCD3_TotalSeqB\tCD3_TotalSeqB\tAntibody Capture\n",
+    );
+    let options = with_filter(FeatureTypeFilter::GeneExpression);
+    let strict = Reader::with_options(&dir, options.clone());
+    assert_eq!(
+        strict.read_shape().unwrap_err().code,
+        kira_scio::ErrorCode::ValidationError
+    );
+    assert_eq!(
+        strict.read_all().unwrap_err().code,
+        kira_scio::ErrorCode::ValidationError
+    );
+    let lenient = Reader::with_options(
+        &dir,
+        ReaderOptions {
+            strict: false,
+            ..options
+        },
+    );
+    assert_eq!(lenient.read_shape().unwrap(), (2, 3));
+    let data = lenient.read_all().unwrap();
+    assert_eq!(data.metadata.feature_types, None);
+    assert_eq!(data.metadata.stats.max_count, 90000.0);
+    assert!(data.metadata.report.feature_type_filter_skipped);
+    assert_eq!(
+        data.metadata.report.invalid_feature_types.as_deref(),
+        Some("missing feature type at row 2")
+    );
 }

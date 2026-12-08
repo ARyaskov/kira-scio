@@ -44,7 +44,11 @@ pub(crate) fn read_all(
 }
 
 #[cfg(not(feature = "tenx-h5"))]
-pub(crate) fn read_shape(path: &Path, _limits: ReadLimits) -> ScioResult<ShapeProbe> {
+pub(crate) fn read_shape(
+    path: &Path,
+    _strict: bool,
+    _limits: ReadLimits,
+) -> ScioResult<ShapeProbe> {
     Err(ScioError::new(
         ErrorCode::FeatureDisabled,
         "tenx-h5 feature is disabled for this build",
@@ -63,6 +67,7 @@ mod imp {
 
     use super::ReadLimits;
     use crate::error::{ErrorCode, ScioError, ScioResult};
+    use crate::formats::checked_feature_types;
     use crate::formats::hdf5_util::{
         MajorAxis, check_read_buffer, compressed_to_csc, hdf5_err, matrix_dimensions, parse_err,
         read_string_dataset, vector_len,
@@ -100,20 +105,38 @@ mod imp {
         matrix_dimensions(&shape, false, limits, path)
     }
 
+    fn read_feature_types(
+        features: &Group,
+        path: &Path,
+        limits: ReadLimits,
+    ) -> ScioResult<Option<Vec<String>>> {
+        if !features.link_exists("feature_type") {
+            return Ok(None);
+        }
+        let ds = features.dataset("feature_type").map_err(|_| {
+            parse_err(
+                format!("{}/feature_type is not a dataset", features.name()),
+                path,
+            )
+        })?;
+        read_string_dataset(&ds, path, limits).map(Some)
+    }
+
     /// Shape from the `shape` dataset plus feature types; no entries read.
-    pub(crate) fn read_shape(path: &Path, limits: ReadLimits) -> ScioResult<ShapeProbe> {
+    pub(crate) fn read_shape(
+        path: &Path,
+        strict: bool,
+        limits: ReadLimits,
+    ) -> ScioResult<ShapeProbe> {
         let file = open(path)?;
         let (group, label) = locate_matrix_group(&file, path)?;
         let (n_cells, n_genes) = read_dims(&group, &label, path, limits)?;
-        let feature_types = match group.group("features") {
-            Ok(features) if features.link_exists("feature_type") => {
-                let ds = features
-                    .dataset("feature_type")
-                    .map_err(|_| parse_err(format!("{label}/features/feature_type"), path))?;
-                Some(read_string_dataset(&ds, path, limits)?).filter(|t| t.len() == n_genes)
-            }
-            _ => None,
+        let column = match group.group("features") {
+            Ok(features) => read_feature_types(&features, path, limits),
+            Err(_) => Ok(None),
         };
+        let feature_types =
+            checked_feature_types(column, n_genes, strict, path, &mut IngestReport::default())?;
         Ok(ShapeProbe {
             n_cells,
             n_genes,
@@ -161,12 +184,7 @@ mod imp {
             } else {
                 ids.clone()
             };
-            let types = if features.link_exists("feature_type") {
-                Some(read("feature_type")?)
-            } else {
-                None
-            };
-            (ids, names, types)
+            (ids, names, read_feature_types(&features, path, limits))
         } else {
             // Cell Ranger 2 layout.
             let ids = strings("genes")?;
@@ -175,7 +193,7 @@ mod imp {
             } else {
                 ids.clone()
             };
-            (ids, names, None)
+            (ids, names, Ok(None))
         };
         if raw_names.len() != raw_ids.len() {
             return Err(parse_err(
@@ -199,12 +217,11 @@ mod imp {
             .enumerate()
             .map(|(i, (id, name))| normalize_gene_symbol(id, Some(name), i))
             .collect();
-        let feature_types = feature_types.filter(|t| t.len() == n_genes);
 
         report.relabeled_genes = fix_length(&mut gene_ids, n_genes, strict, "gene", path, |i| {
             normalize_gene_id("", None, i)
         })?;
-        fix_length(
+        report.relabeled_gene_symbols = fix_length(
             &mut gene_symbols,
             n_genes,
             strict,
@@ -220,6 +237,9 @@ mod imp {
             path,
             synth_barcode,
         )?;
+
+        let feature_types =
+            checked_feature_types(feature_types, n_genes, strict, path, &mut report)?;
 
         let matrix = compressed_to_csc(
             &group,

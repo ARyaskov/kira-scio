@@ -161,3 +161,55 @@ fn unsorted_columns_are_reduced_without_mixing_cells() {
     assert!(data.metadata.report.is_lossless());
     data.matrix.validate().unwrap();
 }
+
+#[test]
+fn short_feature_type_columns_follow_strictness() {
+    use hdf5::types::FixedAscii;
+    let dir = common::temp_dir("tenx_short_feature_types");
+    let path = dir.join("matrix.h5");
+    std::fs::copy(fixture("v3_filtered"), &path).unwrap();
+    {
+        let file = hdf5::File::open_rw(&path).unwrap();
+        let name = "matrix/features/feature_type";
+        file.unlink(name).unwrap();
+        let value = FixedAscii::<32>::from_ascii("Gene Expression").unwrap();
+        file.new_dataset_builder()
+            .with_data(&[value])
+            .create(name)
+            .unwrap();
+    }
+
+    let options = ReaderOptions {
+        feature_types: FeatureTypeFilter::GeneExpression,
+        strict: true,
+        ..ReaderOptions::default()
+    };
+    let strict = Reader::with_options(&path, options.clone());
+    assert_eq!(
+        strict.read_shape().unwrap_err().code,
+        ErrorCode::DimensionMismatch
+    );
+    assert_eq!(
+        strict.read_all().unwrap_err().code,
+        ErrorCode::DimensionMismatch
+    );
+
+    let lenient = Reader::with_options(
+        &path,
+        ReaderOptions {
+            strict: false,
+            ..options
+        },
+    );
+    assert_eq!(lenient.read_shape().unwrap(), (2, 3));
+    let data = lenient.read_all().unwrap();
+    assert_eq!(data.matrix.values, [5.0, 1.0, 3.0]);
+    assert_eq!(data.metadata.feature_types, None);
+    assert!(data.metadata.report.feature_type_filter_skipped);
+    assert_eq!(
+        data.metadata.report.invalid_feature_types.as_deref(),
+        Some("feature type count 1 does not match gene count 3")
+    );
+    assert_eq!(data.metadata.report.excluded_features, 0);
+    assert!(!data.metadata.report.is_lossless());
+}

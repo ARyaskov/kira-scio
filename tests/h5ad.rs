@@ -391,3 +391,180 @@ fn sparse_input_errors_take_precedence_over_duplicate_sum_overflow() {
     assert_eq!(err.code, ErrorCode::ValidationError);
     assert!(err.message.contains("X/data[4]"), "{err}");
 }
+
+#[test]
+fn h5ad_label_count_mismatches_follow_strictness() {
+    use hdf5::types::FixedAscii;
+    let dir = common::temp_dir("h5ad_label_lengths");
+    let path = dir.join("labels.h5ad");
+    std::fs::copy(fixture("feature_types"), &path).unwrap();
+    {
+        let file = hdf5::File::open_rw(&path).unwrap();
+        for (name, labels) in [
+            ("obs/_index", &["CELL1", "CELL2", "EXTRA"][..]),
+            ("var/_index", &["ENSG1", "ENSG2"][..]),
+            ("var/gene_symbols", &["A"][..]),
+        ] {
+            if file.link_exists(name) {
+                file.unlink(name).unwrap();
+            }
+            let labels: Vec<FixedAscii<16>> = labels
+                .iter()
+                .map(|s| FixedAscii::from_ascii(*s).unwrap())
+                .collect();
+            file.new_dataset_builder()
+                .with_data(&labels)
+                .create(name)
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        Reader::new(&path).read_all().unwrap_err().code,
+        ErrorCode::DimensionMismatch
+    );
+
+    let data = Reader::with_options(&path, lenient()).read_all().unwrap();
+    assert_eq!(data.metadata.barcodes, ["CELL1", "CELL2"]);
+    assert_eq!(data.metadata.gene_ids, ["ENSG1", "ENSG2", "gene_00000003"]);
+    assert_eq!(data.metadata.gene_symbols, ["A", "ENSG2", "gene_00000003"]);
+    assert_eq!(data.matrix.values, [5.0, 9000.0, 3.0, 8000.0]);
+    assert!(data.metadata.feature_types.is_some());
+    let report = &data.metadata.report;
+    use kira_scio::CountMismatch;
+    assert_eq!(
+        report.relabeled_barcodes,
+        Some(CountMismatch {
+            expected: 2,
+            found: 3
+        })
+    );
+    assert_eq!(
+        report.relabeled_genes,
+        Some(CountMismatch {
+            expected: 3,
+            found: 2
+        })
+    );
+    assert_eq!(
+        report.relabeled_gene_symbols,
+        Some(CountMismatch {
+            expected: 3,
+            found: 1
+        })
+    );
+    assert!(!report.is_lossless());
+
+    let filtered = Reader::with_options(
+        &path,
+        ReaderOptions {
+            feature_types: kira_scio::FeatureTypeFilter::GeneExpression,
+            ..lenient()
+        },
+    );
+    assert_eq!(filtered.read_shape().unwrap(), (2, 2));
+    let data = filtered.read_all().unwrap();
+    assert_eq!(data.matrix.values, [5.0, 3.0]);
+    assert_eq!(data.metadata.report.excluded_features, 1);
+    assert!(!data.metadata.report.feature_type_filter_skipped);
+}
+
+#[test]
+fn h5ad_rejects_invalid_feature_types_in_strict_shape_and_full_reads() {
+    let dir = common::temp_dir("h5ad_invalid_feature_types");
+    let path = dir.join("types.h5ad");
+    std::fs::copy(fixture("feature_types"), &path).unwrap();
+    {
+        let file = hdf5::File::open_rw(&path).unwrap();
+        file.unlink("var/feature_types").unwrap();
+        file.new_dataset_builder()
+            .with_data(&[1_i32, 2, 3])
+            .create("var/feature_types")
+            .unwrap();
+    }
+    let strict = Reader::new(&path);
+    assert!(strict.read_shape().is_err());
+    assert!(strict.read_all().is_err());
+    let lenient = Reader::with_options(
+        &path,
+        ReaderOptions {
+            feature_types: kira_scio::FeatureTypeFilter::GeneExpression,
+            ..lenient()
+        },
+    );
+    assert_eq!(lenient.read_shape().unwrap(), (2, 3));
+    let data = lenient.read_all().unwrap();
+    assert_eq!(data.matrix.n_genes, 3);
+    assert_eq!(data.metadata.feature_types, None);
+    let report = &data.metadata.report;
+    assert!(report.feature_type_filter_skipped);
+    assert!(
+        report
+            .invalid_feature_types
+            .as_deref()
+            .unwrap()
+            .contains("expected a string dataset")
+    );
+    assert_eq!(report.excluded_features, 0);
+    assert!(!report.is_lossless());
+    assert!(!report.is_clean());
+
+    let report = Reader::with_options(&path, ReaderOptions::default())
+        .read_metadata()
+        .unwrap()
+        .report;
+    assert!(report.invalid_feature_types.is_some());
+    assert!(!report.feature_type_filter_skipped);
+}
+
+#[test]
+fn h5ad_raw_symbol_mismatch_is_isolated_to_the_selected_matrix() {
+    use hdf5::types::FixedAscii;
+    use kira_scio::{CountMismatch, H5adSource};
+    let dir = common::temp_dir("h5ad_raw_symbol_count");
+    let path = dir.join("raw.h5ad");
+    std::fs::copy(fixture("raw_layer"), &path).unwrap();
+    {
+        let file = hdf5::File::open_rw(&path).unwrap();
+        let column = "raw/var/gene_symbols";
+        file.unlink(column).unwrap();
+        let symbols =
+            ["RAW_A", "RAW_B", "RAW_C", "EXTRA"].map(|s| FixedAscii::<16>::from_ascii(s).unwrap());
+        file.new_dataset_builder()
+            .with_data(&symbols)
+            .create(column)
+            .unwrap();
+    }
+
+    let main = Reader::new(&path).read_metadata().unwrap();
+    assert_eq!(main.gene_symbols, ["A", "B", "C"]);
+    assert_eq!(main.report.relabeled_gene_symbols, None);
+
+    let options = ReaderOptions {
+        h5ad_source: H5adSource::RawX,
+        strict: true,
+        ..ReaderOptions::default()
+    };
+    let strict = Reader::with_options(&path, options.clone());
+    let err = strict.read_all().unwrap_err();
+    assert_eq!(err.code, ErrorCode::DimensionMismatch);
+    assert!(err.message.contains("gene symbol"), "{err}");
+
+    let lenient = Reader::with_options(
+        &path,
+        ReaderOptions {
+            strict: false,
+            ..options
+        },
+    );
+    let data = lenient.read_all().unwrap();
+    assert_eq!(data.metadata.gene_symbols, ["RAW_A", "RAW_B", "RAW_C"]);
+    assert_eq!(data.metadata.report.relabeled_genes, None);
+    assert_eq!(
+        data.metadata.report.relabeled_gene_symbols,
+        Some(CountMismatch {
+            expected: 3,
+            found: 4
+        })
+    );
+    assert_eq!(data.matrix.values, [5.0, 1.0, 3.0]);
+}

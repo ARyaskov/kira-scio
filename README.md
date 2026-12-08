@@ -63,7 +63,7 @@ let reader = Reader::with_options("/path/to/input", ReaderOptions {
 });
 ```
 
-- `feature_types`: `All` (default), `GeneExpression`, or `Only([...])`. Applies when the source declares feature types (10x v3 `features.tsv`, 10x `.h5`, anndata `var/feature_types`); the excluded count is recorded in `report.excluded_features`.
+- `feature_types` accepts `All` (default), `GeneExpression`, or `Only([...])`. Applies when the source declares feature types (10x v3 `features.tsv`, 10x `.h5`, anndata `var/feature_types`); the excluded count is recorded in `report.excluded_features`. If no usable column is available, `report.feature_type_filter_skipped` is set for a requested filter. `report.invalid_feature_types` explains why a declared column was discarded in lenient mode. An absent column has no error detail.
 - `h5ad_source`: `X` (default), `RawX` (labels from `raw/var`), or `Layer(name)`. A missing source is a `MissingFile` error.
 - `strip_ensembl_versions` (default `true`): strips the `.N` suffix from Ensembl stable ids of any species and feature type (`ENSG`, `ENSMUSG`, `ENSDARG`, `ENST`, …).
 - `make_gene_labels_unique` (default `false`): renames repeated gene ids and symbols `X`, `X-1`, `X-2`, … The original duplicates stay listed in `report.duplicate_gene_ids`; duplicates are detected the same way for every format.
@@ -87,7 +87,8 @@ let reader = Reader::with_options("/path/to/input", ReaderOptions {
 | Coordinate outside the declared shape | error | dropped, counted |
 | NaN / infinite value | error | dropped, counted |
 | MTX header entry count ≠ entries found (truncation) | error | accepted, recorded |
-| Label vector length ≠ matrix dimension | error | resized with synthesized labels, recorded |
+| Label vector length differs from matrix dimension | error | trailing labels truncated or missing labels supplied, mismatch recorded |
+| Declared feature types are unreadable, incomplete, or the wrong length | error | column discarded, reason recorded, requested filter skipped |
 | Duplicate coordinates | summed, counted | summed, counted |
 | Duplicate sum cannot fit in a finite `f32` | error | coordinate dropped, counted |
 | Explicit zeros in a sparse input | dropped, counted | dropped, counted |
@@ -136,7 +137,7 @@ Supported layouts:
 - String columns as variable- or fixed-length string datasets, `nullable-string-array` groups (anndata ≥ 0.10) or `categorical` groups.
 - Gene symbols from the first of `gene_symbols`, `feature_name`, `gene_symbol`, `gene_name`, `symbol`.
 
-`ReaderOptions::h5ad_source` selects `/X`, `raw/X` or `layers/<name>`. `.h5ad.gz` must be decompressed first.
+`ReaderOptions::h5ad_source` selects `/X`, `raw/X` or `layers/<name>`. In lenient mode, label counts are repaired against the selected matrix shape. Missing barcodes and gene IDs receive placeholders. Missing symbols fall back to the corresponding gene IDs. `.h5ad.gz` must be decompressed first.
 
 Test fixtures live in `tests/fixtures/h5ad` and are regenerated with `python3 tests/fixtures/h5ad/generate.py tests/fixtures/h5ad` (requires `anndata`, `h5py`, `scipy`).
 
