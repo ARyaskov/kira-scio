@@ -12,7 +12,7 @@ use hdf5::{Dataset, Group};
 
 use crate::error::{ErrorCode, ScioError, ScioResult};
 use crate::limits::{ReadLimits, check_limit, limit_error};
-use crate::model::{IngestReport, SoaCscMatrix};
+use crate::model::{IngestReport, SoaCscMatrix, recover_non_finite_sum};
 
 pub(crate) fn parse_err(msg: impl Into<String>, source: &Path) -> ScioError {
     ScioError::new(ErrorCode::ParseError, msg).with_path(source.to_path_buf())
@@ -288,55 +288,209 @@ pub(crate) fn compressed_to_csc(
         ));
     }
 
-    let data: Vec<f32> = data_dataset.read_raw().map_err(|e| hdf5_err(e, source))?;
-    let mut triplets: Vec<(u32, u32, f32)> = Vec::with_capacity(data.len());
-    for major_i in 0..major {
-        let start = indptr[major_i] as usize;
-        let end = indptr[major_i + 1] as usize;
-        for k in start..end {
-            let minor_i = indices[k] as u64;
-            let val = data[k];
-            if minor_i >= minor as u64 {
-                if strict {
-                    return Err(ScioError::new(
-                        ErrorCode::ValidationError,
-                        format!(
-                            "{label}/indices[{k}] = {minor_i} is out of range for shape \
-                             {n_cells}x{n_genes} (use strict=false to drop)"
-                        ),
-                    )
-                    .with_path(source.to_path_buf()));
-                }
-                report.dropped_out_of_range += 1;
-                continue;
+    let mut data: Vec<f32> = data_dataset.read_raw().map_err(|e| hdf5_err(e, source))?;
+    // Validate in file order before reducing any coordinates, so a bad
+    // input record retains precedence over a later canonicalization error.
+    let mut kept = data.len();
+    for (k, (&index, value)) in indices.iter().zip(&mut data).enumerate() {
+        if index as u64 >= minor as u64 {
+            if strict {
+                return Err(ScioError::new(
+                    ErrorCode::ValidationError,
+                    format!(
+                        "{label}/indices[{k}] = {index} is out of range for shape \
+                         {n_cells}x{n_genes} (use strict=false to drop)"
+                    ),
+                )
+                .with_path(source));
             }
-            if !val.is_finite() {
-                if strict {
-                    return Err(ScioError::new(
-                        ErrorCode::ValidationError,
-                        format!("non-finite value in {label}/data[{k}] (use strict=false to drop)"),
-                    )
-                    .with_path(source.to_path_buf()));
-                }
-                report.dropped_non_finite += 1;
-                continue;
+            report.dropped_out_of_range += 1;
+        } else if !value.is_finite() {
+            if strict {
+                return Err(ScioError::new(
+                    ErrorCode::ValidationError,
+                    format!("non-finite value in {label}/data[{k}] (use strict=false to drop)"),
+                )
+                .with_path(source));
             }
-            if val == 0.0 {
-                report.explicit_zeros += 1;
-                continue;
-            }
-            let minor_i = minor_i as usize;
-            let (cell, gene) = match major_axis {
-                MajorAxis::Cells => (major_i, minor_i),
-                #[cfg(feature = "h5ad")]
-                MajorAxis::Genes => (minor_i, major_i),
-            };
-            triplets.push((cell as u32, gene as u32, val));
+            report.dropped_non_finite += 1;
+        } else if *value == 0.0 {
+            report.explicit_zeros += 1;
+        } else {
+            continue;
         }
+        *value = 0.0;
+        kept -= 1;
     }
 
-    let matrix = SoaCscMatrix::from_triplets(n_cells, n_genes, triplets, strict, report)
+    let mut matrix = match major_axis {
+        MajorAxis::Cells => columns_from_cells(&indptr, &indices, data, kept, n_genes),
+        #[cfg(feature = "h5ad")]
+        MajorAxis::Genes => {
+            let matrix = columns_from_genes(&indptr, &indices, &data, kept, n_cells);
+            drop(data);
+            matrix
+        }
+    };
+    drop(indices);
+
+    canonicalize_columns(&mut matrix, major_axis, strict, report)
         .map_err(|e| e.with_path(source))?;
     matrix.validate()?;
     Ok(matrix)
+}
+
+/// Cell-major input already has the output column layout. Reuse the data
+/// allocation and shift surviving values left only if entries were dropped.
+fn columns_from_cells(
+    indptr: &[i64],
+    indices: &[i64],
+    mut values: Vec<f32>,
+    kept: usize,
+    n_genes: usize,
+) -> SoaCscMatrix {
+    let n_cells = indptr.len() - 1;
+    let mut row_idx = Vec::with_capacity(kept);
+    let mut col_ptr = Vec::with_capacity(indptr.len());
+    if kept == values.len() {
+        row_idx.extend(indices.iter().map(|&index| index as u32));
+        col_ptr.extend(indptr.iter().map(|&offset| offset as u64));
+    } else {
+        col_ptr.push(0);
+        for offsets in indptr.windows(2) {
+            for read in offsets[0] as usize..offsets[1] as usize {
+                let value = values[read];
+                if value != 0.0 {
+                    values[row_idx.len()] = value;
+                    row_idx.push(indices[read] as u32);
+                }
+            }
+            col_ptr.push(row_idx.len() as u64);
+        }
+        values.truncate(kept);
+        if kept < values.capacity() / 2 {
+            values.shrink_to_fit();
+        }
+    }
+    SoaCscMatrix {
+        n_cells,
+        n_genes,
+        col_ptr,
+        row_idx,
+        values,
+    }
+}
+
+/// Count entries per destination column, then scatter in gene order.
+/// This also preserves source order among duplicates of each coordinate.
+#[cfg(feature = "h5ad")]
+fn columns_from_genes(
+    indptr: &[i64],
+    indices: &[i64],
+    data: &[f32],
+    kept: usize,
+    n_cells: usize,
+) -> SoaCscMatrix {
+    let n_genes = indptr.len() - 1;
+    let mut col_ptr = vec![0u64; n_cells + 1];
+    for (&cell, &value) in indices.iter().zip(data) {
+        if value != 0.0 {
+            col_ptr[cell as usize + 1] += 1;
+        }
+    }
+    for cell in 0..n_cells {
+        col_ptr[cell + 1] += col_ptr[cell];
+    }
+
+    let mut next = col_ptr[..n_cells].to_vec();
+    let mut row_idx = vec![0u32; kept];
+    let mut values = vec![0.0; kept];
+    for (gene, offsets) in indptr.windows(2).enumerate() {
+        for read in offsets[0] as usize..offsets[1] as usize {
+            let value = data[read];
+            if value != 0.0 {
+                let cursor = &mut next[indices[read] as usize];
+                row_idx[*cursor as usize] = gene as u32;
+                values[*cursor as usize] = value;
+                *cursor += 1;
+            }
+        }
+    }
+    SoaCscMatrix {
+        n_cells,
+        n_genes,
+        col_ptr,
+        row_idx,
+        values,
+    }
+}
+
+/// Finish the CSC in place: only unsorted cell-major columns need a stable
+/// sort, and only repeated rows need the duplicate reduction.
+fn canonicalize_columns(
+    matrix: &mut SoaCscMatrix,
+    major_axis: MajorAxis,
+    strict: bool,
+    report: &mut IngestReport,
+) -> ScioResult<()> {
+    let mut scratch = Vec::new();
+    let mut start = 0;
+    let mut write = 0;
+    for cell in 0..matrix.n_cells {
+        let end = matrix.col_ptr[cell + 1] as usize;
+        matrix.col_ptr[cell] = write as u64;
+        let rows = &mut matrix.row_idx[start..end];
+        if rows.is_sorted_by(|a, b| a < b) {
+            if write != start {
+                matrix.row_idx.copy_within(start..end, write);
+                matrix.values.copy_within(start..end, write);
+            }
+            write += end - start;
+        } else {
+            if major_axis == MajorAxis::Cells && !rows.is_sorted() {
+                let values = &mut matrix.values[start..end];
+                scratch.clear();
+                scratch.extend(rows.iter().copied().zip(values.iter().copied()));
+                scratch.sort_by_key(|&(row, _)| row);
+                for ((row, value), &(sorted_row, sorted_value)) in
+                    rows.iter_mut().zip(values).zip(&scratch)
+                {
+                    *row = sorted_row;
+                    *value = sorted_value;
+                }
+            }
+
+            let mut read = start;
+            while read < end {
+                let gene = matrix.row_idx[read];
+                let first = read;
+                let mut value = matrix.values[read];
+                read += 1;
+                while read < end && matrix.row_idx[read] == gene {
+                    value += matrix.values[read];
+                    read += 1;
+                }
+                report.merged_duplicates += read - first - 1;
+                if !value.is_finite() {
+                    value = recover_non_finite_sum(
+                        matrix.values[first..read].iter().copied(),
+                        cell,
+                        gene,
+                        strict,
+                        report,
+                    )?;
+                }
+                if value != 0.0 {
+                    matrix.row_idx[write] = gene;
+                    matrix.values[write] = value;
+                    write += 1;
+                }
+            }
+        }
+        start = end;
+    }
+    matrix.col_ptr[matrix.n_cells] = write as u64;
+    matrix.row_idx.truncate(write);
+    matrix.values.truncate(write);
+    Ok(())
 }

@@ -4,6 +4,8 @@
 
 use std::path::PathBuf;
 
+mod common;
+
 use kira_scio::{
     DetectedFormat, ErrorCode, FeatureTypeFilter, Reader, ReaderOptions, detect_input_format,
 };
@@ -123,4 +125,39 @@ fn provenance_records_cell_ranger_dialect_and_kind() {
     let md = Reader::new(fixture("v2_legacy")).read_metadata().unwrap();
     assert_eq!(md.provenance.dialect, "cellranger-h5-v2");
     assert_eq!(md.provenance.matrix_kind, MatrixKind::Unknown);
+}
+
+#[test]
+fn unsorted_columns_are_reduced_without_mixing_cells() {
+    let dir = common::temp_dir("unsorted_tenx_h5");
+    let path = dir.join("matrix.h5");
+    std::fs::copy(fixture("v3_filtered"), &path).unwrap();
+    {
+        let file = hdf5::File::open_rw(&path).unwrap();
+        let group = file.group("matrix").unwrap();
+        group
+            .dataset("indptr")
+            .unwrap()
+            .write_raw(&[0_u32, 4, 5])
+            .unwrap();
+        group.unlink("indices").unwrap();
+        group
+            .new_dataset_builder()
+            .with_data(&[2_u32, 0, 2, 0, 1])
+            .create("indices")
+            .unwrap();
+        group.unlink("data").unwrap();
+        group
+            .new_dataset_builder()
+            .with_data(&[5.0_f32, 8.0, -5.0, 3.0, 2.0])
+            .create("data")
+            .unwrap();
+    }
+    let data = Reader::new(&path).read_all().unwrap();
+    assert_eq!(data.matrix.col_ptr, [0, 1, 2]);
+    assert_eq!(data.matrix.row_idx, [0, 1]);
+    assert_eq!(data.matrix.values, [11.0, 2.0]);
+    assert_eq!(data.metadata.report.merged_duplicates, 2);
+    assert!(data.metadata.report.is_lossless());
+    data.matrix.validate().unwrap();
 }

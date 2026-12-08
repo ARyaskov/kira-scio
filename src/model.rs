@@ -5,8 +5,8 @@
 //!
 //! Canonical form: within every column the row indices are strictly
 //! increasing (sorted, no duplicate coordinates) and no explicit zeros are
-//! stored. Every reader produces this form via [`SoaCscMatrix::from_triplets`]
-//! and [`SoaCscMatrix::validate`] rejects anything else.
+//! stored. Each reader produces this form, and [`SoaCscMatrix::validate`]
+//! checks the invariants.
 
 use crate::error::{ErrorCode, ScioError, ScioResult};
 
@@ -169,9 +169,8 @@ impl SoaCscMatrix {
     /// Builds a canonical CSC matrix from `(col, row, value)` triplets.
     ///
     /// Duplicate coordinates are summed (Matrix Market / SciPy convention) and
-    /// entries whose value is exactly zero after merging are dropped. Returns
-    /// the matrix and the number of merged duplicate entries. Callers must
-    /// ensure `col < n_cells` and `row < n_genes`; the public
+    /// entries whose value is exactly zero after merging are dropped. Callers
+    /// must ensure `col < n_cells` and `row < n_genes`; the public
     /// [`Self::try_from_triplets`] checks this.
     pub(crate) fn from_triplets(
         n_cells: usize,
@@ -204,23 +203,16 @@ impl SoaCscMatrix {
             }
             report.merged_duplicates += j - i - 1;
             if !val.is_finite() {
-                // Retry with a wider accumulator; later duplicates may cancel.
-                val = triplets[i..j]
-                    .iter()
-                    .map(|&(_, _, value)| f64::from(value))
-                    .sum::<f64>() as f32;
-                if !val.is_finite() {
-                    if strict {
-                        return Err(ScioError::new(
-                            ErrorCode::ValidationError,
-                            format!("non-finite sum at cell {col}, gene {row}"),
-                        ));
-                    }
-                    report.dropped_non_finite_sums += 1;
-                }
+                val = recover_non_finite_sum(
+                    triplets[i..j].iter().map(|&(_, _, value)| value),
+                    col as usize,
+                    row,
+                    strict,
+                    report,
+                )?;
             }
             i = j;
-            if val == 0.0 || !val.is_finite() {
+            if val == 0.0 {
                 continue;
             }
             while cur_col < col {
@@ -242,6 +234,29 @@ impl SoaCscMatrix {
             values,
         })
     }
+}
+
+/// Retry a non-finite coordinate sum in a wider accumulator, preserving
+/// input order. Zero signals a cancelled or dropped coordinate.
+pub(crate) fn recover_non_finite_sum(
+    values: impl Iterator<Item = f32>,
+    cell: usize,
+    gene: u32,
+    strict: bool,
+    report: &mut IngestReport,
+) -> ScioResult<f32> {
+    let value = values.map(f64::from).sum::<f64>() as f32;
+    if value.is_finite() {
+        return Ok(value);
+    }
+    if strict {
+        return Err(ScioError::new(
+            ErrorCode::ValidationError,
+            format!("non-finite sum at cell {cell}, gene {gene}"),
+        ));
+    }
+    report.dropped_non_finite_sums += 1;
+    Ok(0.0)
 }
 
 /// Whole-matrix summary computed over stored (non-zero) entries.

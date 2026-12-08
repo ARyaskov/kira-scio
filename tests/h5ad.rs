@@ -312,3 +312,82 @@ fn csr_duplicate_sum_overflow_is_reported() {
     assert_eq!(data.matrix.values, [1.0, 3.0]);
     assert_eq!(data.metadata.report.dropped_non_finite_sums, 1);
 }
+
+#[test]
+fn sparse_orientations_keep_duplicate_order_and_repair_counts() {
+    let dir = common::temp_dir("sparse_orientation_repairs");
+    let large = 16_777_216.0_f32;
+    // Both files describe the same matrix, including a cancelled coordinate
+    // and a sum whose value depends on the order of its duplicate records.
+    for (layout, ptr, indices, values) in [
+        (
+            "csr",
+            [0, 5, 9, 9],
+            [2, 1, 7, 2, 0, 0, 2, 0, 0],
+            [9.0, 0.0, f32::NAN, -9.0, f32::NAN, large, 4.0, -large, 1.0],
+        ),
+        (
+            "csc",
+            [0, 4, 6, 9],
+            [1, 0, 1, 1, 0, 5, 0, 1, 0],
+            [large, f32::NAN, -large, 1.0, 0.0, f32::NAN, 9.0, 4.0, -9.0],
+        ),
+    ] {
+        let path = dir.join(format!("{layout}.h5ad"));
+        std::fs::copy(fixture(layout), &path).unwrap();
+        {
+            let file = hdf5::File::open_rw(&path).unwrap();
+            let group = file.group("X").unwrap();
+            for name in ["indptr", "indices", "data"] {
+                group.unlink(name).unwrap();
+            }
+            let ptr = if layout == "csr" { &ptr[..3] } else { &ptr[..] };
+            group
+                .new_dataset_builder()
+                .with_data(ptr)
+                .create("indptr")
+                .unwrap();
+            group
+                .new_dataset_builder()
+                .with_data(&indices)
+                .create("indices")
+                .unwrap();
+            group
+                .new_dataset_builder()
+                .with_data(&values)
+                .create("data")
+                .unwrap();
+        }
+        let data = Reader::with_options(&path, lenient()).read_all().unwrap();
+        assert_eq!(data.matrix.col_ptr, [0, 0, 2], "{layout}");
+        assert_eq!(data.matrix.row_idx, [0, 2], "{layout}");
+        assert_eq!(data.matrix.values, [1.0, 4.0], "{layout}");
+        assert_eq!(data.metadata.marginals.cell_total_counts, [0.0, 5.0]);
+        assert_eq!(data.metadata.marginals.gene_total_counts, [1.0, 0.0, 4.0]);
+        let report = &data.metadata.report;
+        assert_eq!(report.merged_duplicates, 3, "{layout}");
+        assert_eq!(report.dropped_out_of_range, 1, "{layout}");
+        assert_eq!(report.dropped_non_finite, 1, "{layout}");
+        assert_eq!(report.explicit_zeros, 1, "{layout}");
+        assert_eq!(report.dropped_non_finite_sums, 0, "{layout}");
+        assert!(!report.is_lossless(), "{layout}");
+        data.matrix.validate().unwrap();
+    }
+}
+
+#[test]
+fn sparse_input_errors_take_precedence_over_duplicate_sum_overflow() {
+    let dir = common::temp_dir("csr_error_precedence");
+    let path = dir.join("invalid.h5ad");
+    std::fs::copy(fixture("messy"), &path).unwrap();
+    {
+        let file = hdf5::File::open_rw(&path).unwrap();
+        file.dataset("X/data")
+            .unwrap()
+            .write_raw(&[1.0_f32, f32::MAX, 0.0, f32::MAX, f32::NAN])
+            .unwrap();
+    }
+    let err = Reader::new(&path).read_matrix().unwrap_err();
+    assert_eq!(err.code, ErrorCode::ValidationError);
+    assert!(err.message.contains("X/data[4]"), "{err}");
+}
