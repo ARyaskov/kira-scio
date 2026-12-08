@@ -5,8 +5,16 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: stable
   RUSTFLAGS: -D warnings
 
 jobs:
@@ -14,13 +22,14 @@ jobs:
     name: fmt + clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: rustfmt, clippy
+          persist-credentials: false
+      - name: Install Rust and lint components
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - name: Install HDF5
         run: sudo apt-get update && sudo apt-get install -y libhdf5-dev
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-features --all-targets -- -D warnings
@@ -34,9 +43,12 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         features: [default, all]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install HDF5 (Linux)
         if: matrix.features == 'all' && runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libhdf5-dev
@@ -52,12 +64,28 @@ jobs:
         if: matrix.features == 'all'
         run: cargo test --all-features
 
+  rustsec:
+    name: Audit Rust dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked --version '=0.22.3'
+      - name: Check RustSec advisories for all features
+        run: |
+          cargo generate-lockfile
+          cargo deny --all-features --locked check --show-stats advisories
+
   fixtures:
     name: fixtures are reproducible
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - run: pip install anndata h5py numpy scipy

@@ -1,0 +1,4 @@
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"

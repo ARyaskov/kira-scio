@@ -203,6 +203,8 @@ checked against exact integer sums. The CI workflow covers Linux and macOS,
 formatting, lint, and HDF5 fixture structure. The MSRV workflow takes the
 minimum Rust version from `Cargo.toml` and runs the default and all-feature
 test suites with that toolchain.
+CI also runs `cargo deny --all-features --locked check advisories` against
+a fresh Cargo lockfile and the current RustSec advisory database.
 
 ### Ingestion benchmarks
 
