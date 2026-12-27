@@ -269,6 +269,8 @@ mod imp {
             marginals: Default::default(),
             report,
             provenance: Provenance {
+                expression_scale: Default::default(),
+                scale_evidence: Default::default(),
                 source_path: path.to_path_buf(),
                 dialect: if label == "/matrix" {
                     "cellranger-h5-v3"

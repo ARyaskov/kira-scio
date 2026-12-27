@@ -36,7 +36,7 @@ let report = &all.metadata.report;
 assert!(report.is_lossless());
 
 // Whole-matrix summary and per-cell / per-gene marginals.
-assert!(all.metadata.stats.is_integer, "not raw counts");
+// Units require producer evidence. Integer values alone cannot establish them.
 let library_size = &all.metadata.marginals.cell_total_counts;
 let genes_detected = &all.metadata.marginals.cell_n_features;
 ```
@@ -106,7 +106,7 @@ let reader = Reader::with_options("/path/to/input", ReaderOptions {
 
 ## Statistics
 
-`InputMetadata::stats` (`MatrixStats`) summarizes stored entries: `nnz`, `total_counts`, `min_count`, `max_count`, `sparsity`, plus two integrity flags, `is_integer` and `has_negative`, that tell whether the matrix can be treated as raw counts.
+`InputMetadata::stats` (`MatrixStats`) summarizes stored entries: `nnz`, `total_counts`, `min_count`, `max_count`, `sparsity`, plus two integrity flags, `is_integer` and `has_negative`, that describe stored values. Declare known units with `with_expression_scale`. The raw/filtered barcode classification is independent of expression units.
 
 `InputMetadata::marginals` (`Marginals`) holds the first-pass QC covariates computed in one pass over the canonical matrix: per cell `cell_total_counts`, `cell_n_features`, `cell_top_fraction` (share of the 50 largest entries); per gene `gene_total_counts`, `gene_n_cells`. `Marginals::fraction_in_gene_set` computes the per-cell share of any caller-defined gene set (mitochondrial, ribosomal, spike-ins) so the crate stays free of biology.
 
@@ -189,7 +189,7 @@ A directory must hold a single prefixed dataset; to read one of several (`A_matr
 
 ## Format detection
 
-Extension first (`.mtx`, `.h5ad`, `.h5`, `.tsv`, `.csv`, `.gz` variants, BD `*_MolsPerCell.csv` and `raw_counts.tsv` names), then content sniffing for other files: a Matrix Market header, a `#`-commented table or a `Cell_Index` first column identify MTX and BD Rhapsody; everything else is a dense table. The value type is not a signal: fractional values only mean the table was normalized upstream, which `MatrixStats::is_integer` reports.
+Extension first (`.mtx`, `.h5ad`, `.h5`, `.tsv`, `.csv`, `.gz` variants, BD `*_MolsPerCell.csv` and `raw_counts.tsv` names), then content sniffing for other files: a Matrix Market header, a `#`-commented table or a `Cell_Index` first column identify MTX and BD Rhapsody; everything else is a dense table. The value type is not a signal: fractional values may represent weighted assignments or transformations. AnnData raw/X is a snapshot with no guaranteed measurement scale.
 
 ## Development
 

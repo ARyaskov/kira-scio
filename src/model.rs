@@ -312,9 +312,7 @@ pub struct MatrixStats {
     pub max_count: f64,
     /// `1 - nnz / (n_cells * n_genes)`; 1 for an empty shape.
     pub sparsity: f64,
-    /// Every stored value is a whole number. Raw UMI/read counts are; a
-    /// `false` here means the matrix was normalized, scaled or otherwise
-    /// transformed upstream and must not be treated as counts.
+    /// True for integral stored values, regardless of measurement units.
     pub is_integer: bool,
     /// At least one stored value is negative (scaled/centered data).
     pub has_negative: bool,
@@ -373,7 +371,7 @@ pub struct Marginals {
     /// Number of stored (non-zero) features per cell.
     pub cell_n_features: Vec<u32>,
     /// Fraction of each cell's total held by its [`TOP_FEATURES`] largest
-    /// entries; 0 for an empty cell. Only meaningful for non-negative data.
+    /// entries; 0 for an empty cell. Empty vector for signed data.
     pub cell_top_fraction: Vec<f32>,
     /// Sum of stored values per gene.
     pub gene_total_counts: Vec<f64>,
@@ -408,6 +406,9 @@ impl Marginals {
             cell_top_fraction.push(top_fraction(vals, total, &mut scratch));
         }
 
+        if matrix.values.iter().any(|v| v.as_f64() < 0.0) {
+            cell_top_fraction.clear();
+        }
         Self {
             cell_total_counts,
             cell_n_features,
@@ -445,6 +446,12 @@ impl Marginals {
                 .zip(&matrix.values[start..end])
             {
                 total += v.as_f64();
+                if v.as_f64() < 0.0 {
+                    return Err(ScioError::new(
+                        ErrorCode::ValidationError,
+                        "gene fractions require nonnegative values",
+                    ));
+                }
                 if mask[r as usize] {
                     in_set += v.as_f64();
                 }
@@ -499,6 +506,10 @@ pub struct CountMismatch {
 /// for provenance.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IngestReport {
+    /// Properties observed before coordinate reduction.
+    pub negative_inputs: usize,
+    pub fractional_inputs: usize,
+
     pub synthesized_gene_ids: usize,
     pub synthesized_barcodes: usize,
     pub substituted_symbols: usize,
@@ -641,10 +652,36 @@ impl MatrixKind {
     }
 }
 
+/// Meaning declared by the producer or caller. A layer name, filename
+/// or integer-looking values alone never establish the measurement unit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExpressionScale {
+    #[default]
+    Unknown,
+    RawUmi,
+    RawReadCounts,
+    WeightedCounts,
+    Normalized,
+    LogNormalized,
+    Scaled,
+    Binary,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScaleEvidence {
+    #[default]
+    Unspecified,
+    Caller,
+}
+
 /// Where the data came from and which dialect of the format it used;
 /// meant to be persisted next to the canonical matrix.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Provenance {
+    pub expression_scale: ExpressionScale,
+    pub scale_evidence: ScaleEvidence,
+
     /// The file the matrix was actually read from (after directory
     /// resolution), e.g. `…/matrix.mtx.gz` or `…/Sample_DBEC_MolsPerCell.csv`.
     pub source_path: std::path::PathBuf,

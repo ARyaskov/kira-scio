@@ -145,6 +145,8 @@ pub(crate) fn read_mtx<T: crate::Scalar>(
         marginals: Default::default(),
         report,
         provenance: Provenance {
+            expression_scale: Default::default(),
+            scale_evidence: Default::default(),
             dialect: if ds.features.is_some() {
                 "mtx-v3"
             } else if ds.genes.is_some() {

@@ -88,6 +88,8 @@ pub(crate) fn parse_dense_full<T: crate::Scalar>(
         marginals: Default::default(),
         report: parsed.report,
         provenance: Provenance {
+            expression_scale: Default::default(),
+            scale_evidence: Default::default(),
             source_path: path.to_path_buf(),
             dialect: if parsed.cell_major {
                 "dense-cell-major"

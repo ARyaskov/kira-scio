@@ -344,6 +344,8 @@ mod imp {
             marginals: Default::default(),
             report,
             provenance: Provenance {
+                expression_scale: Default::default(),
+                scale_evidence: Default::default(),
                 source_path: path.to_path_buf(),
                 dialect: match read_attr_string(&file, "encoding-version", path)? {
                     Some(v) => format!("anndata-{v}"),

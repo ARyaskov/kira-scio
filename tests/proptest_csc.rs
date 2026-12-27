@@ -109,7 +109,13 @@ proptest! {
         for f in &mg.cell_top_fraction {
             prop_assert!(f.is_finite());
         }
-        let all = Marginals::fraction_in_gene_set(&m, &vec![true; n_genes]).unwrap();
+        let fractions=Marginals::fraction_in_gene_set(&m,&vec![true;n_genes]);
+        if m.values().iter().any(|v| *v<0.0) {
+            prop_assert!(fractions.is_err());
+            prop_assert!(mg.cell_top_fraction.is_empty());
+            return Ok(());
+        }
+        let all=fractions.unwrap();
         for (frac, total) in all.iter().zip(&mg.cell_total_counts) {
             if *total != 0.0 {
                 prop_assert!((frac - 1.0).abs() < 1e-6);

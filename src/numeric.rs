@@ -86,6 +86,7 @@ macro_rules! floats {
                 None
             }
             fn integer(value: i128, strict: bool, r: &mut IngestReport) -> ScioResult<Self> {
+                r.negative_inputs += usize::from(value < 0);
                 let result = value as Self;
                 if result as i128 != value || result as f64 >= 2.0f64.powi(127) {
                     if strict {
@@ -97,6 +98,8 @@ macro_rules! floats {
             }
             fn real(value: f64, strict: bool, r: &mut IngestReport) -> ScioResult<Self> {
                 let result = value as Self;
+                r.negative_inputs += usize::from(value < 0.0);
+                r.fractional_inputs += usize::from(value.is_finite() && value.fract() != 0.);
                 if value.is_finite() && (result as f64) != value {
                     if strict
                         && ((value.fract() == 0.0 && value.abs() <= u64::MAX as f64)
@@ -128,7 +131,10 @@ macro_rules! floats {
                 {
                     // A slice cannot have enough entries to overflow i128 at this magnitude.
                     let exact = values.iter().map(|v| v.as_f64() as i128).sum::<i128>();
-                    return Self::integer(exact, strict, r);
+                    let negatives = r.negative_inputs;
+                    let result = Self::integer(exact, strict, r);
+                    r.negative_inputs = negatives;
+                    return result;
                 }
                 // Neumaier compensation keeps small terms when large opposite signs cancel.
                 let (mut sum, mut correction) = (0.0f64, 0.0f64);
@@ -152,7 +158,10 @@ macro_rules! floats {
                     r.dropped_non_finite_sums += 1;
                     return Ok(0.0);
                 }
-                Self::real(total, strict, r)
+                let counts = (r.negative_inputs, r.fractional_inputs);
+                let result = Self::real(total, strict, r);
+                (r.negative_inputs, r.fractional_inputs) = counts;
+                result
             }
         }
     };

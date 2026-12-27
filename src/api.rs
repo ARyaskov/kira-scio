@@ -39,8 +39,8 @@ impl FeatureTypeFilter {
 /// Which matrix of an AnnData file to read.
 ///
 /// Public h5ad files frequently carry a normalized `X` while the raw counts
-/// live in `raw/X` or in a layer such as `layers/counts`. Check
-/// `MatrixStats::is_integer` on the result if you need counts.
+/// live in `raw/X` or in a layer such as `layers/counts`. Verify
+/// units with the producer before declaring counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum H5adSource {
@@ -105,6 +105,7 @@ pub struct Reader {
     shared_labels: bool,
     dense_options: crate::DenseOptions,
     gene_columns: GeneColumns,
+    scale: Option<crate::ExpressionScale>,
     limits: ReadLimits,
     /// Metadata from one stable version of the selected source files.
     metadata: Mutex<Option<(SourceVersion, InputMetadata)>>,
@@ -118,6 +119,7 @@ impl Clone for Reader {
             shared_labels: self.shared_labels,
             dense_options: self.dense_options,
             gene_columns: self.gene_columns.clone(),
+            scale: self.scale,
             limits: self.limits,
             metadata: Mutex::new(None),
         }
@@ -136,6 +138,7 @@ impl Reader {
             shared_labels: false,
             dense_options: Default::default(),
             gene_columns: GeneColumns::default(),
+            scale: None,
             limits: ReadLimits::default(),
             metadata: Mutex::new(None),
         }
@@ -179,6 +182,12 @@ impl Reader {
 
     pub fn with_strict(mut self, value: bool) -> Self {
         self.options.strict = value;
+        self.metadata = Mutex::new(None);
+        self
+    }
+
+    pub fn with_expression_scale(mut self, scale: crate::ExpressionScale) -> Self {
+        self.scale = Some(scale);
         self.metadata = Mutex::new(None);
         self
     }
@@ -324,7 +333,7 @@ impl Reader {
         let strict = self.options.strict;
         let (mut metadata, mut matrix) = match source {
             InputSource::Mtx(dataset) => {
-                crate::formats::mtx10x::read_mtx(dataset, strict, self.limits)?
+                crate::formats::mtx10x::read_mtx::<T>(dataset, strict, self.limits)?
             }
             InputSource::Bd(path) => crate::formats::bd_rhapsody::read_resolved(
                 path,
@@ -373,6 +382,39 @@ impl Reader {
         }
         if let Some(m) = metadata.report.relabeled_barcodes {
             metadata.report.synthesized_barcodes += m.expected.saturating_sub(m.found);
+        }
+        use crate::{ExpressionScale, ScaleEvidence};
+        let provenance = &mut metadata.provenance;
+        if let Some(scale) = self.scale {
+            provenance.expression_scale = scale;
+            provenance.scale_evidence = ScaleEvidence::Caller;
+        }
+        match provenance.expression_scale {
+            ExpressionScale::RawUmi | ExpressionScale::RawReadCounts | ExpressionScale::Binary => {
+                if metadata.report.negative_inputs > 0
+                    || metadata.report.fractional_inputs > 0
+                    || !metadata.report.values_preserved()
+                    || matrix.values().iter().any(|v| {
+                        let x = v.as_f64();
+                        x < 0.0
+                            || x.fract() != 0.0
+                            || (provenance.expression_scale == ExpressionScale::Binary && x != 1.0)
+                    })
+                {
+                    return Err(ScioError::new(
+                        ErrorCode::ValidationError,
+                        "invalid values for declared counts or binary data",
+                    )
+                    .with_path(&self.input));
+                }
+            }
+            ExpressionScale::WeightedCounts if metadata.report.negative_inputs > 0 => {
+                return Err(
+                    ScioError::new(ErrorCode::ValidationError, "negative weighted count")
+                        .with_path(&self.input),
+                );
+            }
+            _ => {}
         }
         self.apply_feature_filter(&mut metadata, &mut matrix)?;
         self.finalize_labels(&mut metadata);

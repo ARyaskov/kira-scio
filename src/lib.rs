@@ -22,6 +22,6 @@ pub use formats::dense::{DenseOptions, DenseOrientation, DenseRowLabelHeader, Mi
 pub use formats::mtx10x::{MtxDatasetPaths, detect_prefix, discover};
 pub use limits::ReadLimits;
 pub use model::{
-    CanonicalData, CountMismatch, IngestReport, InputMetadata, Marginals, MatrixKind, MatrixStats,
-    Provenance, SoaCscMatrix, TOP_FEATURES,
+    CanonicalData, CountMismatch, ExpressionScale, IngestReport, InputMetadata, Marginals,
+    MatrixKind, MatrixStats, Provenance, ScaleEvidence, SoaCscMatrix, TOP_FEATURES,
 };
