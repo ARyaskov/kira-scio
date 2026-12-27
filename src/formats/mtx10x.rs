@@ -478,13 +478,8 @@ fn parse_matrix_market<T: crate::Scalar>(
                 }
                 field = Some(MtxField::Real);
             }
-            if T::INTEGER && field == Some(MtxField::Real) {
-                return Err(ScioError::new(
-                    ErrorCode::UnsupportedFormat,
-                    "integer reads require integer or pattern MTX",
-                )
-                .with_path(source));
-            }
+            // Legacy Cell Ranger writes a real banner for integer tokens.
+            // Unsigned reads still validate each token as an exact integer.
             let mut cur = line;
             let r = take_token(&mut cur)
                 .and_then(parse_uint)

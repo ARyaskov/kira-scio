@@ -86,3 +86,22 @@ fn hdf5_integer_data_never_travels_through_float() {
         assert!(r.read_typed::<f64>().is_err());
     }
 }
+
+#[test]
+fn legacy_real_banner_allows_only_exact_integer_tokens_for_counts() {
+    let d = common::temp_dir("legacy_real");
+    for (value, expected) in [
+        ("9007199254740993", Some(9007199254740993)),
+        ("1.5", None),
+        ("1.00000000000000001", None),
+    ] {
+        let p = d.file(
+            "matrix.mtx",
+            &format!("%%MatrixMarket matrix coordinate real general\n1 1 1\n1 1 {value}\n"),
+        );
+        assert_eq!(
+            Reader::new(p).read_mtx_counts().ok().map(|m| m.values()[0]),
+            expected
+        );
+    }
+}
