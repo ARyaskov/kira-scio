@@ -143,6 +143,14 @@ enum IntegerBlock {
 }
 
 impl IntegerBlock {
+    fn has_negative(&self) -> bool {
+        match self {
+            Self::U32(_) | Self::U64(_) => false,
+            Self::I32(v) => v.iter().any(|&n| n < 0),
+            Self::I64(v) => v.iter().any(|&n| n < 0),
+        }
+    }
+
     fn get(&self, offset: usize) -> i128 {
         match self {
             Self::I32(values) => values[offset].into(),
@@ -207,7 +215,7 @@ fn block_len(
     limits: ReadLimits,
     source: &Path,
 ) -> ScioResult<usize> {
-    const TARGET_BLOCK_BYTES: usize = 8 * 1024 * 1024;
+    const TARGET_BLOCK_BYTES: usize = 512 * 1024;
 
     check_read_buffer(1, item_bytes, limits, source)?;
     let mut entries = limits.max_hdf5_dataset_bytes.min(TARGET_BLOCK_BYTES) / item_bytes;
@@ -297,7 +305,7 @@ impl SparseEntries<'_> {
         }
         for range in block_ranges(self.len, self.block_len) {
             let indices = self.indices.read(range.clone(), self.source)?;
-            if (0..range.len()).any(|offset| indices.get(offset) < 0) {
+            if indices.has_negative() {
                 return Err(parse_err(
                     format!("{}/indices contains a negative index", self.label),
                     self.source,
@@ -318,14 +326,15 @@ impl SparseEntries<'_> {
             for (offset, value) in values.into_iter().enumerate() {
                 let position = start + offset;
                 let minor = indices.get(offset);
-                match self.keep(position, minor, value, report) {
-                    Ok(true) => {
-                        while position >= self.indptr[major + 1] {
-                            major += 1;
-                        }
-                        accept(major, minor as u32, value)?;
+                if minor < self.minor as i128 && value != T::default() && value.is_finite() {
+                    while position >= self.indptr[major + 1] {
+                        major += 1;
                     }
-                    Ok(false) => {}
+                    accept(major, minor as u32, value)?;
+                    continue;
+                }
+                match self.handle_invalid(position, minor, value, report) {
+                    Ok(()) => {}
                     Err(error) => {
                         first_value_error = Some(error);
                         break;
@@ -336,36 +345,36 @@ impl SparseEntries<'_> {
         first_value_error.map_or(Ok(()), Err)
     }
 
-    fn keep<T: Scalar>(
+    #[cold]
+    fn handle_invalid<T: Scalar>(
         &self,
         position: usize,
         minor: i128,
         value: T,
         report: &mut IngestReport,
-    ) -> ScioResult<bool> {
+    ) -> ScioResult<()> {
         let message = if minor >= self.minor as i128 {
             if !self.strict {
                 report.dropped_out_of_range += 1;
-                return Ok(false);
+                return Ok(());
             }
             format!(
-                "{0}/indices[{position}] = {minor} is out of range for the minor axis                  of length {1} (use strict=false to drop)",
+                "{0}/indices[{position}] = {minor} is out of range for the minor axis of length {1} (use strict=false to drop)",
                 self.label, self.minor,
             )
         } else if !value.is_finite() {
             if !self.strict {
                 report.dropped_non_finite += 1;
-                return Ok(false);
+                return Ok(());
             }
             format!(
                 "non-finite value in {}/data[{position}] (use strict=false to drop)",
                 self.label,
             )
-        } else if value == T::default() {
-            report.explicit_zeros += 1;
-            return Ok(false);
         } else {
-            return Ok(true);
+            debug_assert_eq!(value, T::default());
+            report.explicit_zeros += 1;
+            return Ok(());
         };
         Err(ScioError::new(ErrorCode::ValidationError, message).with_path(self.source))
     }
@@ -382,7 +391,9 @@ fn columns_from_cells<T: Scalar>(
     let mut values = Vec::with_capacity(entries.len);
     col_ptr.push(0);
     entries.visit(report, |cell, gene, value: T| {
-        col_ptr.resize(col_ptr.len().max(cell + 1), row_idx.len() as u64);
+        if col_ptr.len() <= cell {
+            col_ptr.resize(cell + 1, row_idx.len() as u64);
+        }
         row_idx.push(gene);
         values.push(value);
         Ok(())

@@ -593,40 +593,49 @@ mod imp {
             block_rows -= block_rows % chunk_rows;
         }
 
+        use hdf5::types::{IntSize, TypeDescriptor};
+        let dtype = dataset
+            .dtype()
+            .and_then(|t| t.to_descriptor())
+            .map_err(|e| hdf5_err(e, source))?;
         // An AnnData row is a cell, so each input row produces one
         // canonical CSC column with already ordered gene indices.
         for start in (0..n_cells).step_by(block_rows) {
             let end = start + block_rows.min(n_cells - start);
-            let block_values = crate::numeric::read_dense::<T>(
-                dataset,
-                start..end,
-                0..n_genes,
-                strict,
-                report,
-                source,
-            )?;
-            for (offset, row) in block_values.chunks_exact(n_genes).enumerate() {
-                for (gene, &value) in row.iter().enumerate() {
-                    if value == T::default() {
-                        continue;
-                    }
-                    if !value.is_finite() {
-                        if strict {
-                            let cell = start + offset;
-                            let name = dataset.name();
-                            return Err(ScioError::new(
-                                ErrorCode::ValidationError,
-                                format!("non-finite value in dense {name} at ({cell}, {gene}) (use strict=false to drop)"),
-                            )
-                            .with_path(source));
+            // Convert only stored entries. Iterating the native slice avoids a
+            // second dense block and keeps unsigned values out of f64.
+            macro_rules! scan {
+                ($ty:ty,$method:ident) => {{
+                    let block=dataset.read_slice_2d::<$ty,_>((start..end,0..n_genes)).map_err(|e|hdf5_err(e,source))?;
+                    for (offset,row) in block.rows().into_iter().enumerate(){
+                        for (gene,&raw) in row.iter().enumerate(){
+                            if raw==<$ty>::default(){continue;}
+                            let value=T::$method(raw.into(),strict,report).map_err(|e|e.with_path(source))?;
+                            if value==T::default(){continue;}
+                            if !value.is_finite(){
+                                if strict{
+                                    let cell=start+offset;
+                                    let name=dataset.name();
+                                    return Err(ScioError::new(ErrorCode::ValidationError,
+                                        format!("non-finite value in dense {name} at ({cell}, {gene}) (use strict=false to drop)")).with_path(source));
+                                }
+                                report.dropped_non_finite+=1;
+                                continue;
+                            }
+                            row_idx.push(gene as u32);
+                            values.push(value);
                         }
-                        report.dropped_non_finite += 1;
-                        continue;
+                        col_ptr.push(values.len() as u64);
                     }
-                    row_idx.push(gene as u32);
-                    values.push(value);
-                }
-                col_ptr.push(values.len() as u64);
+                }};
+            }
+            match dtype {
+                TypeDescriptor::Unsigned(IntSize::U4) => scan!(u32, integer),
+                TypeDescriptor::Integer(IntSize::U4) => scan!(i32, integer),
+                TypeDescriptor::Unsigned(_) => scan!(u64, integer),
+                TypeDescriptor::Integer(_) => scan!(i64, integer),
+                TypeDescriptor::Float(_) => scan!(f64, real),
+                _ => return Err(parse_err("unsupported HDF5 numeric type", source)),
             }
         }
         SoaCscMatrix::try_from_csc(n_cells, n_genes, col_ptr, row_idx, values)

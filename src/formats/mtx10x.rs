@@ -566,14 +566,20 @@ fn parse_matrix_market<T: crate::Scalar>(
         let val = match field {
             MtxField::Pattern => T::integer(1, strict, &mut report)?,
             _ => {
-                let raw = take_token(&mut cur)
-                    .and_then(|v| std::str::from_utf8(v).ok())
-                    .ok_or_else(|| malformed("value", line_no))?;
-                crate::numeric::token::<T>(raw, field == MtxField::Integer, strict, &mut report)
-                    .map_err(|e| {
-                        ScioError::new(e.code, format!("{} at line {line_no}", e.message))
-                            .with_path(source)
-                    })?
+                let token = take_token(&mut cur).ok_or_else(|| malformed("value", line_no))?;
+                if token.len() <= 9
+                    && let Some(count) = parse_uint(token)
+                {
+                    T::integer(count as i128, strict, &mut report)
+                } else {
+                    let raw =
+                        std::str::from_utf8(token).map_err(|_| malformed("value", line_no))?;
+                    crate::numeric::token::<T>(raw, field == MtxField::Integer, strict, &mut report)
+                }
+                .map_err(|e| {
+                    ScioError::new(e.code, format!("{} at line {line_no}", e.message))
+                        .with_path(source)
+                })?
             }
         };
         if strict && take_token(&mut cur).is_some() {

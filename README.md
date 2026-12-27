@@ -235,6 +235,9 @@ a fresh Cargo lockfile and the current RustSec advisory database.
 
 ### Ingestion benchmarks
 
+See the [validation report](docs/validation.md) for measured regressions,
+memory usage, external comparisons and the paired benchmark command.
+
 `ingest_bench` generates equivalent inputs in sorted MTX, shuffled MTX,
 gzip-compressed MTX, 10x HDF5, and sparse and dense H5AD. The HDF5 fixtures
 are generated when their corresponding Cargo features are enabled.
@@ -243,7 +246,7 @@ are generated when their corresponding Cargo features are enabled.
 cargo build --release --example ingest_bench --all-features
 bench=target/release/examples/ingest_bench
 "$bench" generate target/ingest-cases
-for input in mtx-sorted mtx-unsorted mtx-gzip tenx.h5 csr.h5ad dense.h5ad; do
+for input in mtx-sorted mtx-unsorted mtx-gzip tenx.h5 csr.h5ad csc.h5ad dense.h5ad; do
   "$bench" measure "target/ingest-cases/$input"
 done
 ```

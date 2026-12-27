@@ -86,6 +86,10 @@ macro_rules! floats {
                 None
             }
             fn integer(value: i128, strict: bool, r: &mut IngestReport) -> ScioResult<Self> {
+                // Every supported floating-point format represents these counts exactly.
+                if (0..=16_777_216).contains(&value) {
+                    return Ok(value as u32 as Self);
+                }
                 r.negative_inputs += usize::from(value < 0);
                 let result = value as Self;
                 if result as i128 != value || result as f64 >= 2.0f64.powi(127) {
@@ -236,26 +240,27 @@ mod hdf {
             |e: hdf5::Error| ScioError::new(ErrorCode::ParseError, e.to_string()).with_path(source);
         macro_rules! read {
             ($ty:ty,$method:ident) => {{
-                let values = if let Some(cols) = cols {
+                let convert = |&value: &$ty| {
+                    T::$method(value.into(), strict, report).map_err(|e| e.with_path(source))
+                };
+                if let Some(cols) = cols {
                     ds.read_slice_2d::<$ty, _>((range, cols))
                         .map_err(fail)?
-                        .into_iter()
-                        .collect::<Vec<_>>()
+                        .iter()
+                        .map(convert)
+                        .collect()
                 } else {
                     ds.read_slice_1d::<$ty, _>(range)
                         .map_err(fail)?
-                        .into_iter()
-                        .collect::<Vec<_>>()
-                };
-                values
-                    .into_iter()
-                    .map(|value| {
-                        T::$method(value.into(), strict, report).map_err(|e| e.with_path(source))
-                    })
-                    .collect()
+                        .iter()
+                        .map(convert)
+                        .collect()
+                }
             }};
         }
         match ds.dtype().and_then(|ty| ty.to_descriptor()).map_err(fail)? {
+            TypeDescriptor::Unsigned(hdf5::types::IntSize::U4) => read!(u32, integer),
+            TypeDescriptor::Integer(hdf5::types::IntSize::U4) => read!(i32, integer),
             TypeDescriptor::Integer(_) => read!(i64, integer),
             TypeDescriptor::Unsigned(_) => read!(u64, integer),
             TypeDescriptor::Float(_) => read!(f64, real),

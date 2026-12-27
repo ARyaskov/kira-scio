@@ -227,6 +227,35 @@ mod hdf5_fixtures {
             write(&group, "indices", &row_idx)?;
             write(&group, "data", &values)?;
 
+            let csc = create_anndata(&root.join("csc.h5ad"), &barcodes, &genes)?;
+            let x = csc.create_group("X")?;
+            x.new_attr::<VarLenUnicode>()
+                .shape(())
+                .create("encoding-type")?
+                .write_scalar(&"csc_matrix".parse::<VarLenUnicode>()?)?;
+            x.new_attr_builder()
+                .with_data(&[workload.cells as i64, workload.genes as i64])
+                .create("shape")?;
+            let mut columns = vec![Vec::new(); workload.genes];
+            for (cell, offsets) in indptr.windows(2).enumerate() {
+                for i in offsets[0] as usize..offsets[1] as usize {
+                    columns[row_idx[i] as usize].push((cell as u32, values[i]));
+                }
+            }
+            let mut ptr = vec![0u64];
+            let mut cells = Vec::with_capacity(workload.nnz());
+            let mut counts = Vec::with_capacity(workload.nnz());
+            for column in columns {
+                for (cell, count) in column {
+                    cells.push(cell);
+                    counts.push(count);
+                }
+                ptr.push(cells.len() as u64);
+            }
+            write(&x, "indptr", &ptr)?;
+            write(&x, "indices", &cells)?;
+            write(&x, "data", &counts)?;
+
             let mut dense = vec![0u32; workload.dense_len().unwrap()];
             for (cell, offsets) in indptr.windows(2).enumerate() {
                 for i in offsets[0] as usize..offsets[1] as usize {
@@ -243,19 +272,69 @@ mod hdf5_fixtures {
     }
 }
 
-fn measure(path: &Path, workload: Workload) -> BenchResult<()> {
+fn measure(path: &Path, workload: Workload, probe: bool) -> BenchResult<()> {
+    if probe {
+        let reader = Reader::new(path);
+        let start = Instant::now();
+        let shape = reader.read_shape()?;
+        let shape_time = start.elapsed();
+        assert_eq!(shape, (workload.cells, workload.genes));
+        let start = Instant::now();
+        let matrix = reader.read_matrix()?;
+        let read_time = start.elapsed();
+        let start = Instant::now();
+        let first = reader.read_metadata_shared()?;
+        let fresh = start.elapsed();
+        let start = Instant::now();
+        let next = reader.read_metadata_shared()?;
+        let repeat = start.elapsed();
+        assert_eq!(first.marginals, next.marginals);
+        verify(workload, &matrix, &first)?;
+        println!(
+            "shape_us={} matrix_us={} metadata_us={} repeat_us={} shared={} oracle=pass",
+            shape_time.as_micros(),
+            read_time.as_micros(),
+            fresh.as_micros(),
+            repeat.as_micros(),
+            std::sync::Arc::ptr_eq(&first, &next)
+        );
+        return Ok(());
+    }
     let started = Instant::now();
     let data = Reader::new(path).read_all()?;
     let elapsed = started.elapsed().as_secs_f64();
 
-    let matrix = &data.matrix;
+    verify(workload, &data.matrix, &data.metadata)?;
+    println!(
+        "{} read_all_seconds={elapsed:.6} nnz={} entries_per_second={:.0} oracle=pass",
+        path.display(),
+        workload.nnz(),
+        workload.nnz() as f64 / elapsed
+    );
+    #[cfg(target_os = "linux")]
+    if let Ok(status) = fs::read_to_string("/proc/self/status")
+        && let Some(kib) = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .and_then(|field| field.split_whitespace().next())
+    {
+        println!("peak_rss_kib={kib}");
+    }
+    Ok(())
+}
+
+fn verify(
+    workload: Workload,
+    matrix: &kira_scio::SoaCscMatrix,
+    metadata: &kira_scio::InputMetadata,
+) -> BenchResult<()> {
     assert_eq!(
         (matrix.n_cells(), matrix.n_genes()),
         (workload.cells, workload.genes)
     );
     assert_eq!(matrix.values().len(), workload.nnz());
-    assert!(data.metadata.report.is_clean());
-    let totals = &data.metadata.marginals.cell_total_counts;
+    assert!(metadata.report.is_clean());
+    let totals = &metadata.marginals.cell_total_counts;
     assert_eq!(totals.len(), workload.cells);
     for (cell, &observed_total) in totals.iter().enumerate() {
         let start = cell * workload.per_cell;
@@ -271,20 +350,6 @@ fn measure(path: &Path, workload: Workload) -> BenchResult<()> {
         assert_eq!(observed_total, total);
     }
     assert_eq!(matrix.col_ptr()[workload.cells] as usize, workload.nnz());
-    println!(
-        "{} read_all_seconds={elapsed:.6} nnz={} oracle=pass",
-        path.display(),
-        workload.nnz()
-    );
-    #[cfg(target_os = "linux")]
-    if let Ok(status) = fs::read_to_string("/proc/self/status")
-        && let Some(kib) = status
-            .lines()
-            .find_map(|line| line.strip_prefix("VmHWM:"))
-            .and_then(|field| field.split_whitespace().next())
-    {
-        println!("peak_rss_kib={kib}");
-    }
     Ok(())
 }
 
@@ -292,14 +357,15 @@ fn main() -> BenchResult<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [command, path, dimensions @ ..] = args.as_slice() else {
         return Err(
-            "usage: ingest_bench <generate|measure> <path> [cells genes entries_per_cell]".into(),
+            "usage: ingest_bench <generate|measure|probe> <path> [cells genes entries_per_cell]"
+                .into(),
         );
     };
     let workload = Workload::parse(dimensions)?;
     let path = Path::new(path);
     match command.as_str() {
         "generate" => generate(path, workload),
-        "measure" => measure(path, workload),
-        _ => Err("expected generate or measure".into()),
+        "measure" | "probe" => measure(path, workload, command == "probe"),
+        _ => Err("expected generate, measure or probe".into()),
     }
 }
