@@ -397,7 +397,8 @@ fn duplicate_sum_can_recover_from_intermediate_overflow() {
     );
     let data = Reader::new(&dir).read_all().unwrap();
     assert_eq!(data.matrix.values(), [3e38_f32]);
-    assert!(data.metadata.report.is_lossless());
+    assert_eq!(data.metadata.report.precision_loss_count, 3);
+    assert!(!data.metadata.report.is_lossless());
 }
 
 #[test]

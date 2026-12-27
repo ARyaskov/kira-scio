@@ -50,11 +50,11 @@ pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
 }
 
 /// Single-pass entry point used by [`Reader::read_all`].
-pub(crate) fn read_mtx(
+pub(crate) fn read_mtx<T: crate::Scalar>(
     ds: &MtxDatasetPaths,
     strict: bool,
     limits: ReadLimits,
-) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
+) -> ScioResult<(InputMetadata, SoaCscMatrix<T>)> {
     let mut parsed = parse_matrix_market(&ds.matrix, strict, limits)?;
     let mut report = std::mem::take(&mut parsed.report);
 
@@ -247,16 +247,16 @@ fn normalize_barcode_idx(idx: usize) -> String {
 }
 
 /// Intermediate triplet form before canonicalization.
-struct ParsedMtx {
+struct ParsedMtx<T> {
     n_genes: usize,
     n_cells: usize,
     /// `(col, row, value)` triplets in file order.
-    triplets: Vec<(u32, u32, f32)>,
+    triplets: Vec<(u32, u32, T)>,
     /// Repairs recorded while scanning the matrix file.
     report: IngestReport,
 }
 
-impl ParsedMtx {
+impl<T> ParsedMtx<T> {
     /// Swaps the gene and cell axes in place.
     fn transpose(&mut self) {
         std::mem::swap(&mut self.n_genes, &mut self.n_cells);
@@ -343,33 +343,16 @@ fn parse_uint(tok: &[u8]) -> Option<usize> {
     Some(v)
 }
 
-/// Optionally signed decimal integer as `f32`; `None` when the token is not
-/// a plain integer (caller falls back to float parsing).
-fn parse_int_value(tok: &[u8]) -> Option<f32> {
-    let (neg, digits) = match tok.first()? {
-        b'-' => (true, &tok[1..]),
-        b'+' => (false, &tok[1..]),
-        _ => (false, tok),
-    };
-    let magnitude = parse_uint(digits)? as f32;
-    Some(if neg { -magnitude } else { magnitude })
-}
-
-fn parse_value(tok: &[u8], field: MtxField) -> Option<f32> {
-    if field == MtxField::Integer
-        && let Some(v) = parse_int_value(tok)
-    {
-        return Some(v);
-    }
-    std::str::from_utf8(tok).ok()?.parse::<f32>().ok()
-}
-
-fn parse_matrix_market(source: &Path, strict: bool, limits: ReadLimits) -> ScioResult<ParsedMtx> {
+fn parse_matrix_market<T: crate::Scalar>(
+    source: &Path,
+    strict: bool,
+    limits: ReadLimits,
+) -> ScioResult<ParsedMtx<T>> {
     let mut n_rows = None::<usize>;
     let mut n_cols = None::<usize>;
     let mut nnz_hint = None::<usize>;
     let mut entries_seen = 0usize;
-    let mut triplets: Vec<(u32, u32, f32)> = Vec::new();
+    let mut triplets: Vec<(u32, u32, T)> = Vec::new();
     let mut report = IngestReport::default();
     let mut field: Option<MtxField> = None;
 
@@ -420,6 +403,13 @@ fn parse_matrix_market(source: &Path, strict: bool, limits: ReadLimits) -> ScioR
                 }
                 field = Some(MtxField::Real);
             }
+            if T::INTEGER && field == Some(MtxField::Real) {
+                return Err(ScioError::new(
+                    ErrorCode::UnsupportedFormat,
+                    "integer reads require integer or pattern MTX",
+                )
+                .with_path(source));
+            }
             let mut cur = line;
             let r = take_token(&mut cur)
                 .and_then(parse_uint)
@@ -461,15 +451,18 @@ fn parse_matrix_market(source: &Path, strict: bool, limits: ReadLimits) -> ScioR
             .and_then(parse_uint)
             .ok_or_else(|| malformed("coordinate", line_no))?;
         let val = match field {
-            MtxField::Integer if strict => take_token(&mut cur)
-                .and_then(parse_int_value)
-                .ok_or_else(|| malformed("integer value", line_no))?,
-            MtxField::Pattern => 1.0,
-            f => take_token(&mut cur)
-                .and_then(|tok| parse_value(tok, f))
-                .ok_or_else(|| malformed("value", line_no))?,
+            MtxField::Pattern => T::integer(1, strict, &mut report)?,
+            _ => {
+                let raw = take_token(&mut cur)
+                    .and_then(|v| std::str::from_utf8(v).ok())
+                    .ok_or_else(|| malformed("value", line_no))?;
+                crate::numeric::token::<T>(raw, field == MtxField::Integer, strict, &mut report)
+                    .map_err(|e| {
+                        ScioError::new(e.code, format!("{} at line {line_no}", e.message))
+                            .with_path(source)
+                    })?
+            }
         };
-
         if strict && take_token(&mut cur).is_some() {
             return Err(malformed("entry width", line_no));
         }
@@ -507,7 +500,7 @@ fn parse_matrix_market(source: &Path, strict: bool, limits: ReadLimits) -> ScioR
             continue;
         }
 
-        if val == 0.0 {
+        if val == T::default() {
             report.explicit_zeros += 1;
         } else {
             triplets.push((col as u32, row as u32, val));

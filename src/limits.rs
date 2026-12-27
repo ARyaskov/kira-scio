@@ -42,7 +42,7 @@ impl ReadLimits {
             "matrix axis length",
             path,
         )?;
-        SoaCscMatrix::check_dims(cells, genes).map_err(|e| e.with_path(path))
+        SoaCscMatrix::<f32>::check_dims(cells, genes).map_err(|e| e.with_path(path))
     }
 
     pub(crate) fn check_entries(self, count: usize, path: &Path) -> ScioResult<()> {

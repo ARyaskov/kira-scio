@@ -28,11 +28,11 @@ pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
 }
 
 #[cfg(not(feature = "tenx-h5"))]
-pub(crate) fn read_all(
+pub(crate) fn read_all<T: crate::Scalar>(
     path: &Path,
     _strict: bool,
     _limits: ReadLimits,
-) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
+) -> ScioResult<(InputMetadata, SoaCscMatrix<T>)> {
     Err(ScioError::new(
         ErrorCode::FeatureDisabled,
         "tenx-h5 feature is disabled for this build",
@@ -141,11 +141,11 @@ mod imp {
         })
     }
 
-    pub(crate) fn read_all(
+    pub(crate) fn read_all<T: crate::Scalar>(
         path: &Path,
         strict: bool,
         limits: ReadLimits,
-    ) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
+    ) -> ScioResult<(InputMetadata, SoaCscMatrix<T>)> {
         let file = open(path)?;
         let mut report = IngestReport::default();
 

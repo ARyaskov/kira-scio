@@ -257,6 +257,27 @@ impl Reader {
         Ok(self.load(&source)?.1)
     }
 
+    /// Exact count import. Use a typed read for other formats.
+    pub fn read_mtx_counts(&self) -> ScioResult<SoaCscMatrix<u64>> {
+        let source = self.resolve_source()?;
+        if !matches!(source, InputSource::Mtx(_)) {
+            return Err(ScioError::new(
+                ErrorCode::UnsupportedFormat,
+                "expected Matrix Market counts",
+            )
+            .with_path(&self.input));
+        }
+        Ok(self.clone().with_strict(true).load::<u64>(&source)?.1)
+    }
+
+    /// Read values directly into the requested storage without an intermediate f32 matrix.
+    pub fn read_typed<T: crate::Scalar>(&self) -> ScioResult<CanonicalData<T>> {
+        let (mut metadata, matrix) = self.load::<T>(&self.resolve_source()?)?;
+        metadata.stats = MatrixStats::from_matrix(&matrix);
+        metadata.marginals = Marginals::from_matrix(&matrix);
+        Ok(CanonicalData { metadata, matrix })
+    }
+
     pub fn read_all(&self) -> ScioResult<CanonicalData> {
         let source = self.resolve_source()?;
         let version = source.metadata_version();
@@ -296,7 +317,10 @@ impl Reader {
     }
 
     /// Common parse and filtering path, including validation and diagnostics.
-    fn load(&self, source: &InputSource) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
+    fn load<T: crate::Scalar>(
+        &self,
+        source: &InputSource,
+    ) -> ScioResult<(InputMetadata, SoaCscMatrix<T>)> {
         let strict = self.options.strict;
         let (mut metadata, mut matrix) = match source {
             InputSource::Mtx(dataset) => {
@@ -325,10 +349,10 @@ impl Reader {
                 crate::formats::tenx_h5::read_all(path, strict, self.limits)?
             }
             InputSource::Loom(path) => {
-                // Stub backend; surfaces FeatureDisabled.
-                let m = crate::formats::loom::read_metadata(path, strict)?;
-                let mx = crate::formats::loom::read_matrix(path, strict)?;
-                (m, mx)
+                return Err(
+                    ScioError::new(ErrorCode::FeatureDisabled, "Loom input disabled")
+                        .with_path(path),
+                );
             }
         };
         if metadata.n_cells != matrix.n_cells() || metadata.n_genes != matrix.n_genes() {
@@ -426,10 +450,10 @@ impl Reader {
         }
     }
 
-    fn apply_feature_filter(
+    fn apply_feature_filter<T: crate::Scalar>(
         &self,
         metadata: &mut InputMetadata,
-        matrix: &mut SoaCscMatrix,
+        matrix: &mut SoaCscMatrix<T>,
     ) -> ScioResult<()> {
         if self.options.feature_types == FeatureTypeFilter::All {
             return Ok(());

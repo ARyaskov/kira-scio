@@ -153,12 +153,12 @@ pub(crate) fn read_shape(
     crate::formats::dense::read_shape(&resolve_bd_input_path(path)?, limits, options)
 }
 
-pub(crate) fn read_resolved(
+pub(crate) fn read_resolved<T: crate::Scalar>(
     path: &Path,
     strict: bool,
     limits: ReadLimits,
     options: DenseOptions,
-) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
+) -> ScioResult<(InputMetadata, SoaCscMatrix<T>)> {
     let (mut md, mx) = crate::formats::dense::parse_dense_full(path, strict, limits, options)?;
     brand(&mut md, path);
     Ok((md, mx))

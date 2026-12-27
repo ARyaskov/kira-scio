@@ -7,6 +7,7 @@
 //! increasing (sorted, no duplicate coordinates) and stored values are
 //! finite and nonzero.
 
+use crate::Scalar;
 use crate::error::{ErrorCode, ScioError, ScioResult};
 
 /// Canonical CSC storage with one column per cell and one row per gene.
@@ -17,19 +18,19 @@ use crate::error::{ErrorCode, ScioError, ScioResult};
 /// ```compile_fail,E0616
 /// use kira_scio::SoaCscMatrix;
 ///
-/// let mut matrix = SoaCscMatrix::try_from_csc(1, 1, vec![0, 1], vec![0], vec![2.0]).unwrap();
+/// let mut matrix = SoaCscMatrix::<f32>::try_from_csc(1, 1, vec![0, 1], vec![0], vec![2.0]).unwrap();
 /// matrix.col_ptr[0] = 1;
 /// ```
 #[derive(Debug, Clone)]
-pub struct SoaCscMatrix {
+pub struct SoaCscMatrix<T = f32> {
     n_cells: usize,
     n_genes: usize,
     col_ptr: Vec<u64>,
     row_idx: Vec<u32>,
-    values: Vec<f32>,
+    values: Vec<T>,
 }
 
-impl SoaCscMatrix {
+impl<T: Scalar> SoaCscMatrix<T> {
     /// Imports owned CSC arrays without copying or changing their contents.
     ///
     /// The offsets must start at zero, be nondecreasing, and contain exactly
@@ -41,7 +42,7 @@ impl SoaCscMatrix {
         n_genes: usize,
         col_ptr: Vec<u64>,
         row_idx: Vec<u32>,
-        values: Vec<f32>,
+        values: Vec<T>,
     ) -> ScioResult<Self> {
         let matrix = Self {
             n_cells,
@@ -75,7 +76,7 @@ impl SoaCscMatrix {
     }
 
     /// Stored values in the same order as the row indices.
-    pub fn values(&self) -> &[f32] {
+    pub fn values(&self) -> &[T] {
         &self.values
     }
 
@@ -112,7 +113,11 @@ impl SoaCscMatrix {
                 "col_ptr must be non-decreasing",
             ));
         }
-        if self.values.iter().any(|&v| !v.is_finite() || v == 0.0) {
+        if self
+            .values
+            .iter()
+            .any(|&v| !v.is_finite() || v == T::default())
+        {
             return Err(ScioError::new(
                 ErrorCode::ValidationError,
                 "CSC values must be finite and nonzero",
@@ -175,7 +180,7 @@ impl SoaCscMatrix {
         }
         let mut col_ptr: Vec<u64> = Vec::with_capacity(self.n_cells + 1);
         let mut row_idx: Vec<u32> = Vec::with_capacity(self.row_idx.len());
-        let mut values: Vec<f32> = Vec::with_capacity(self.values.len());
+        let mut values: Vec<T> = Vec::with_capacity(self.values.len());
         col_ptr.push(0);
         for w in self.col_ptr.windows(2) {
             for k in w[0] as usize..w[1] as usize {
@@ -205,7 +210,7 @@ impl SoaCscMatrix {
     pub fn try_from_triplets(
         n_cells: usize,
         n_genes: usize,
-        triplets: Vec<(u32, u32, f32)>,
+        triplets: Vec<(u32, u32, T)>,
     ) -> ScioResult<(Self, usize)> {
         let mut report = IngestReport::default();
         let matrix = Self::from_triplets(n_cells, n_genes, triplets, true, &mut report)?;
@@ -219,7 +224,7 @@ impl SoaCscMatrix {
     pub(crate) fn from_triplets(
         n_cells: usize,
         n_genes: usize,
-        mut triplets: Vec<(u32, u32, f32)>,
+        mut triplets: Vec<(u32, u32, T)>,
         strict: bool,
         report: &mut IngestReport,
     ) -> ScioResult<Self> {
@@ -243,30 +248,34 @@ impl SoaCscMatrix {
 
         let mut col_ptr: Vec<u64> = Vec::with_capacity(n_cells + 1);
         let mut row_idx: Vec<u32> = Vec::with_capacity(triplets.len());
-        let mut values: Vec<f32> = Vec::with_capacity(triplets.len());
+        let mut values: Vec<T> = Vec::with_capacity(triplets.len());
 
         col_ptr.push(0);
         let mut cur_col: u32 = 0;
         let mut i = 0;
+        let mut group = Vec::new();
         while i < triplets.len() {
-            let (col, row, mut val) = triplets[i];
+            let (col, row, first) = triplets[i];
             let mut j = i + 1;
             while j < triplets.len() && triplets[j].0 == col && triplets[j].1 == row {
-                val += triplets[j].2;
                 j += 1;
             }
             report.merged_duplicates += j - i - 1;
+            let val = if j == i + 1 {
+                first
+            } else {
+                group.clear();
+                group.extend(triplets[i..j].iter().map(|v| v.2));
+                T::sum(&group, col as usize, row, strict, report)?
+            };
             if !val.is_finite() {
-                val = recover_non_finite_sum(
-                    triplets[i..j].iter().map(|&(_, _, value)| value),
-                    col as usize,
-                    row,
-                    strict,
-                    report,
-                )?;
+                return Err(ScioError::new(
+                    ErrorCode::ValidationError,
+                    "non-finite coordinate",
+                ));
             }
             i = j;
-            if val == 0.0 {
+            if val == T::default() {
                 continue;
             }
             while cur_col < col {
@@ -290,38 +299,17 @@ impl SoaCscMatrix {
     }
 }
 
-/// Retry a non-finite coordinate sum in a wider accumulator, preserving
-/// input order. Zero signals a cancelled or dropped coordinate.
-pub(crate) fn recover_non_finite_sum(
-    values: impl Iterator<Item = f32>,
-    cell: usize,
-    gene: u32,
-    strict: bool,
-    report: &mut IngestReport,
-) -> ScioResult<f32> {
-    let value = values.map(f64::from).sum::<f64>() as f32;
-    if value.is_finite() {
-        return Ok(value);
-    }
-    if strict {
-        return Err(ScioError::new(
-            ErrorCode::ValidationError,
-            format!("non-finite sum at cell {cell}, gene {gene}"),
-        ));
-    }
-    report.dropped_non_finite_sums += 1;
-    Ok(0.0)
-}
-
 /// Whole-matrix summary computed over stored (non-zero) entries.
 #[derive(Debug, Clone, Default)]
 pub struct MatrixStats {
+    /// Exact sum for unsigned input, including totals beyond the precision of f64.
+    pub exact_total: Option<u128>,
     pub nnz: usize,
     pub total_counts: f64,
     /// Minimum over stored entries; 0 when the matrix is empty.
-    pub min_count: f32,
+    pub min_count: f64,
     /// Maximum over stored entries; 0 when the matrix is empty.
-    pub max_count: f32,
+    pub max_count: f64,
     /// `1 - nnz / (n_cells * n_genes)`; 1 for an empty shape.
     pub sparsity: f64,
     /// Every stored value is a whole number. Raw UMI/read counts are; a
@@ -333,16 +321,21 @@ pub struct MatrixStats {
 }
 
 impl MatrixStats {
-    pub fn from_matrix(matrix: &SoaCscMatrix) -> Self {
+    pub fn from_matrix<T: Scalar>(matrix: &SoaCscMatrix<T>) -> Self {
         #[cfg(test)]
         qc_calls::STATS.with(|calls| calls.set(calls.get() + 1));
         let nnz = matrix.values.len();
+        let mut exact_total = T::INTEGER.then_some(0u128);
         let mut total = 0f64;
-        let mut min = f32::MAX;
-        let mut max = f32::MIN;
+        let mut min = f64::MAX;
+        let mut max = f64::MIN;
         let mut is_integer = true;
         for &v in &matrix.values {
-            total += f64::from(v);
+            if let (Some(sum), Some(value)) = (&mut exact_total, v.as_count()) {
+                *sum += u128::from(value);
+            }
+            let v = v.as_f64();
+            total += v.as_f64();
             min = min.min(v);
             max = max.max(v);
             is_integer &= v.fract() == 0.0;
@@ -355,7 +348,8 @@ impl MatrixStats {
         };
         Self {
             nnz,
-            total_counts: total,
+            exact_total,
+            total_counts: exact_total.map_or(total, |sum| sum as f64),
             min_count: if nnz > 0 { min } else { 0.0 },
             max_count: if nnz > 0 { max } else { 0.0 },
             sparsity,
@@ -388,7 +382,7 @@ pub struct Marginals {
 }
 
 impl Marginals {
-    pub fn from_matrix(matrix: &SoaCscMatrix) -> Self {
+    pub fn from_matrix<T: Scalar>(matrix: &SoaCscMatrix<T>) -> Self {
         #[cfg(test)]
         qc_calls::MARGINALS.with(|calls| calls.set(calls.get() + 1));
         let n_cells = matrix.n_cells;
@@ -397,7 +391,7 @@ impl Marginals {
         let mut cell_top_fraction = Vec::with_capacity(n_cells);
         let mut gene_total_counts = vec![0f64; matrix.n_genes];
         let mut gene_n_cells = vec![0u32; matrix.n_genes];
-        let mut scratch: Vec<f32> = Vec::new();
+        let mut scratch: Vec<f64> = Vec::new();
 
         for w in matrix.col_ptr.windows(2) {
             let (start, end) = (w[0] as usize, w[1] as usize);
@@ -405,8 +399,8 @@ impl Marginals {
             let vals = &matrix.values[start..end];
             let mut total = 0f64;
             for (&r, &v) in rows.iter().zip(vals) {
-                total += f64::from(v);
-                gene_total_counts[r as usize] += f64::from(v);
+                total += v.as_f64();
+                gene_total_counts[r as usize] += v.as_f64();
                 gene_n_cells[r as usize] += 1;
             }
             cell_total_counts.push(total);
@@ -427,7 +421,10 @@ impl Marginals {
     /// (for example mitochondrial or ribosomal genes selected by the caller
     /// from the symbols). 0 for an empty cell. `mask.len()` must equal
     /// `n_genes`.
-    pub fn fraction_in_gene_set(matrix: &SoaCscMatrix, mask: &[bool]) -> ScioResult<Vec<f32>> {
+    pub fn fraction_in_gene_set<T: Scalar>(
+        matrix: &SoaCscMatrix<T>,
+        mask: &[bool],
+    ) -> ScioResult<Vec<f32>> {
         if mask.len() != matrix.n_genes {
             return Err(ScioError::new(
                 ErrorCode::ValidationError,
@@ -447,9 +444,9 @@ impl Marginals {
                 .iter()
                 .zip(&matrix.values[start..end])
             {
-                total += f64::from(v);
+                total += v.as_f64();
                 if mask[r as usize] {
-                    in_set += f64::from(v);
+                    in_set += v.as_f64();
                 }
             }
             out.push(if total == 0.0 {
@@ -462,7 +459,7 @@ impl Marginals {
     }
 }
 
-fn top_fraction(vals: &[f32], total: f64, scratch: &mut Vec<f32>) -> f32 {
+fn top_fraction<T: Scalar>(vals: &[T], total: f64, scratch: &mut Vec<f64>) -> f32 {
     if total == 0.0 || vals.is_empty() {
         return 0.0;
     }
@@ -470,11 +467,11 @@ fn top_fraction(vals: &[f32], total: f64, scratch: &mut Vec<f32>) -> f32 {
         return 1.0;
     }
     scratch.clear();
-    scratch.extend_from_slice(vals);
+    scratch.extend(vals.iter().map(|v| v.as_f64()));
     // Partition so the TOP_FEATURES largest values sit at the tail.
     let pivot = scratch.len() - TOP_FEATURES;
     scratch.select_nth_unstable_by(pivot, |a, b| a.total_cmp(b));
-    let top: f64 = scratch[pivot..].iter().map(|&v| f64::from(v)).sum();
+    let top: f64 = scratch[pivot..].iter().sum();
     (top / total) as f32
 }
 
@@ -701,9 +698,9 @@ pub(crate) struct ShapeProbe {
 }
 
 #[derive(Debug, Clone)]
-pub struct CanonicalData {
+pub struct CanonicalData<T = f32> {
     pub metadata: InputMetadata,
-    pub matrix: SoaCscMatrix,
+    pub matrix: SoaCscMatrix<T>,
 }
 
 #[cfg(test)]
@@ -725,7 +722,7 @@ mod tests {
     use super::*;
 
     fn matrix(cells: usize, genes: usize, triplets: Vec<(u32, u32, f32)>) -> (SoaCscMatrix, usize) {
-        SoaCscMatrix::try_from_triplets(cells, genes, triplets).unwrap()
+        SoaCscMatrix::<f32>::try_from_triplets(cells, genes, triplets).unwrap()
     }
 
     #[test]
@@ -871,18 +868,18 @@ mod tests {
 
     #[test]
     fn try_from_triplets_rejects_out_of_shape_coordinates() {
-        assert!(SoaCscMatrix::try_from_triplets(2, 2, vec![(2, 0, 1.0)]).is_err());
-        assert!(SoaCscMatrix::try_from_triplets(2, 2, vec![(0, 2, 1.0)]).is_err());
+        assert!(SoaCscMatrix::<f32>::try_from_triplets(2, 2, vec![(2, 0, 1.0)]).is_err());
+        assert!(SoaCscMatrix::<f32>::try_from_triplets(2, 2, vec![(0, 2, 1.0)]).is_err());
         let (m, merged) =
-            SoaCscMatrix::try_from_triplets(2, 2, vec![(1, 1, 1.0), (1, 1, 2.0)]).unwrap();
+            SoaCscMatrix::<f32>::try_from_triplets(2, 2, vec![(1, 1, 1.0), (1, 1, 2.0)]).unwrap();
         assert_eq!(merged, 1);
         assert_eq!(m.values, vec![3.0]);
     }
 
     #[test]
     fn check_dims_rejects_u32_overflow() {
-        SoaCscMatrix::check_dims(10, 10).unwrap();
-        assert!(SoaCscMatrix::check_dims(usize::MAX, 1).is_err());
+        SoaCscMatrix::<f32>::check_dims(10, 10).unwrap();
+        assert!(SoaCscMatrix::<f32>::check_dims(usize::MAX, 1).is_err());
     }
 
     #[test]

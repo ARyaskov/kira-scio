@@ -7,7 +7,7 @@ fn imports_canonical_arrays_and_exposes_the_original_storage() {
     let values = vec![2.0, -1.5, 7.0];
     let pointers = (col_ptr.as_ptr(), row_idx.as_ptr(), values.as_ptr());
 
-    let matrix = SoaCscMatrix::try_from_csc(3, 4, col_ptr, row_idx, values).unwrap();
+    let matrix = SoaCscMatrix::<f32>::try_from_csc(3, 4, col_ptr, row_idx, values).unwrap();
     assert_eq!((matrix.n_cells(), matrix.n_genes()), (3, 4));
     assert_eq!(matrix.col_ptr(), [0, 2, 2, 3]);
     assert_eq!(matrix.row_idx(), [0, 3, 1]);
@@ -37,14 +37,16 @@ fn imports_canonical_arrays_and_exposes_the_original_storage() {
 fn accepts_empty_axes_and_trailing_empty_columns() {
     for (cells, genes) in [(0, 0), (0, 3), (3, 0)] {
         let matrix =
-            SoaCscMatrix::try_from_csc(cells, genes, vec![0; cells + 1], vec![], vec![]).unwrap();
+            SoaCscMatrix::<f32>::try_from_csc(cells, genes, vec![0; cells + 1], vec![], vec![])
+                .unwrap();
         assert_eq!((matrix.n_cells(), matrix.n_genes()), (cells, genes));
         assert_eq!(matrix.col_ptr(), vec![0; cells + 1]);
         assert!(matrix.row_idx().is_empty());
         assert!(matrix.values().is_empty());
     }
 
-    let matrix = SoaCscMatrix::try_from_csc(3, 1, vec![0, 1, 1, 1], vec![0], vec![9.0]).unwrap();
+    let matrix =
+        SoaCscMatrix::<f32>::try_from_csc(3, 1, vec![0, 1, 1, 1], vec![0], vec![9.0]).unwrap();
     assert_eq!(
         Marginals::from_matrix(&matrix).cell_total_counts,
         [9.0, 0.0, 0.0]
@@ -62,11 +64,12 @@ fn rejects_invalid_shapes_and_offsets() {
         (1, vec![0, u64::MAX], vec![0], vec![1.0]),
         (1, vec![0, 1], vec![0], vec![]),
     ] {
-        let error = SoaCscMatrix::try_from_csc(cells, 2, cols, rows, values).unwrap_err();
+        let error = SoaCscMatrix::<f32>::try_from_csc(cells, 2, cols, rows, values).unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationError);
     }
     if let Some(genes) = (u32::MAX as usize).checked_add(1) {
-        let error = SoaCscMatrix::try_from_csc(0, genes, vec![0], vec![], vec![]).unwrap_err();
+        let error =
+            SoaCscMatrix::<f32>::try_from_csc(0, genes, vec![0], vec![], vec![]).unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationError);
     }
 }
@@ -83,7 +86,7 @@ fn rejects_noncanonical_rows_and_values() {
         (vec![0, 1], vec![1.0, f32::INFINITY]),
         (vec![0, 1], vec![1.0, f32::NEG_INFINITY]),
     ] {
-        let error = SoaCscMatrix::try_from_csc(1, 2, vec![0, 2], rows, values).unwrap_err();
+        let error = SoaCscMatrix::<f32>::try_from_csc(1, 2, vec![0, 2], rows, values).unwrap_err();
         assert_eq!(error.code, ErrorCode::ValidationError);
     }
 }

@@ -10,9 +10,10 @@ use hdf5::Location;
 use hdf5::types::{FixedAscii, FixedUnicode, TypeDescriptor, VarLenAscii, VarLenUnicode};
 use hdf5::{Dataset, Group};
 
+use crate::Scalar;
 use crate::error::{ErrorCode, ScioError, ScioResult};
 use crate::limits::{ReadLimits, check_limit, limit_error};
-use crate::model::{IngestReport, SoaCscMatrix, recover_non_finite_sum};
+use crate::model::{IngestReport, SoaCscMatrix};
 
 pub(crate) fn parse_err(msg: impl Into<String>, source: &Path) -> ScioError {
     ScioError::new(ErrorCode::ParseError, msg).with_path(source.to_path_buf())
@@ -218,7 +219,7 @@ pub(crate) enum MajorAxis {
 /// strict/lenient rules and are counted in `report`; explicit zeros and
 /// duplicate coordinates are normalized and counted in both modes.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compressed_to_csc(
+pub(crate) fn compressed_to_csc<T: Scalar>(
     group: &Group,
     label: &str,
     major_axis: MajorAxis,
@@ -228,7 +229,7 @@ pub(crate) fn compressed_to_csc(
     source: &Path,
     report: &mut IngestReport,
     limits: ReadLimits,
-) -> ScioResult<SoaCscMatrix> {
+) -> ScioResult<SoaCscMatrix<T>> {
     limits.check_shape(n_cells, n_genes, source)?;
     let (major, minor) = match major_axis {
         MajorAxis::Cells => (n_cells, n_genes),
@@ -265,7 +266,7 @@ pub(crate) fn compressed_to_csc(
     limits.check_entries(data_count, source)?;
     check_read_buffer(pointer_count, size_of::<i64>(), limits, source)?;
     check_read_buffer(index_count, size_of::<i64>(), limits, source)?;
-    check_read_buffer(data_count, size_of::<f32>(), limits, source)?;
+    check_read_buffer(data_count, size_of::<u64>(), limits, source)?;
 
     let indptr: Vec<i64> = pointers.read_raw().map_err(|e| hdf5_err(e, source))?;
     if indptr.first().copied() != Some(0) || indptr.windows(2).any(|w| w[0] > w[1]) {
@@ -288,7 +289,8 @@ pub(crate) fn compressed_to_csc(
         ));
     }
 
-    let mut data: Vec<f32> = data_dataset.read_raw().map_err(|e| hdf5_err(e, source))?;
+    let mut data =
+        crate::numeric::read_block::<T>(&data_dataset, 0..data_count, strict, report, source)?;
     // Validate in file order before reducing any coordinates, so a bad
     // input record retains precedence over a later canonicalization error.
     let mut kept = data.len();
@@ -314,12 +316,12 @@ pub(crate) fn compressed_to_csc(
                 .with_path(source));
             }
             report.dropped_non_finite += 1;
-        } else if *value == 0.0 {
+        } else if *value == T::default() {
             report.explicit_zeros += 1;
         } else {
             continue;
         }
-        *value = 0.0;
+        *value = T::default();
         kept -= 1;
     }
 
@@ -347,20 +349,20 @@ pub(crate) fn compressed_to_csc(
 }
 
 // Scratch arrays may contain unordered or repeated indices until finalized.
-struct CscBuffers {
+struct CscBuffers<T> {
     col_ptr: Vec<u64>,
     row_idx: Vec<u32>,
-    values: Vec<f32>,
+    values: Vec<T>,
 }
 
 /// Cell-major input already has the output column layout. Reuse the data
 /// allocation and shift surviving values left only if entries were dropped.
-fn columns_from_cells(
+fn columns_from_cells<T: Scalar>(
     indptr: &[i64],
     indices: &[i64],
-    mut values: Vec<f32>,
+    mut values: Vec<T>,
     kept: usize,
-) -> CscBuffers {
+) -> CscBuffers<T> {
     let mut row_idx = Vec::with_capacity(kept);
     let mut col_ptr = Vec::with_capacity(indptr.len());
     if kept == values.len() {
@@ -371,7 +373,7 @@ fn columns_from_cells(
         for offsets in indptr.windows(2) {
             for read in offsets[0] as usize..offsets[1] as usize {
                 let value = values[read];
-                if value != 0.0 {
+                if value != T::default() {
                     values[row_idx.len()] = value;
                     row_idx.push(indices[read] as u32);
                 }
@@ -393,16 +395,16 @@ fn columns_from_cells(
 /// Count entries per destination column, then scatter in gene order.
 /// This also preserves source order among duplicates of each coordinate.
 #[cfg(feature = "h5ad")]
-fn columns_from_genes(
+fn columns_from_genes<T: Scalar>(
     indptr: &[i64],
     indices: &[i64],
-    data: &[f32],
+    data: &[T],
     kept: usize,
     n_cells: usize,
-) -> CscBuffers {
+) -> CscBuffers<T> {
     let mut col_ptr = vec![0u64; n_cells + 1];
     for (&cell, &value) in indices.iter().zip(data) {
-        if value != 0.0 {
+        if value != T::default() {
             col_ptr[cell as usize + 1] += 1;
         }
     }
@@ -412,11 +414,11 @@ fn columns_from_genes(
 
     let mut next = col_ptr[..n_cells].to_vec();
     let mut row_idx = vec![0u32; kept];
-    let mut values = vec![0.0; kept];
+    let mut values = vec![T::default(); kept];
     for (gene, offsets) in indptr.windows(2).enumerate() {
         for read in offsets[0] as usize..offsets[1] as usize {
             let value = data[read];
-            if value != 0.0 {
+            if value != T::default() {
                 let cursor = &mut next[indices[read] as usize];
                 row_idx[*cursor as usize] = gene as u32;
                 values[*cursor as usize] = value;
@@ -433,8 +435,8 @@ fn columns_from_genes(
 
 /// Finish the CSC in place: only unsorted cell-major columns need a stable
 /// sort, and only repeated rows need the duplicate reduction.
-fn canonicalize_columns(
-    columns: &mut CscBuffers,
+fn canonicalize_columns<T: Scalar>(
+    columns: &mut CscBuffers<T>,
     major_axis: MajorAxis,
     strict: bool,
     report: &mut IngestReport,
@@ -471,23 +473,13 @@ fn canonicalize_columns(
             while read < end {
                 let gene = columns.row_idx[read];
                 let first = read;
-                let mut value = columns.values[read];
                 read += 1;
                 while read < end && columns.row_idx[read] == gene {
-                    value += columns.values[read];
                     read += 1;
                 }
                 report.merged_duplicates += read - first - 1;
-                if !value.is_finite() {
-                    value = recover_non_finite_sum(
-                        columns.values[first..read].iter().copied(),
-                        cell,
-                        gene,
-                        strict,
-                        report,
-                    )?;
-                }
-                if value != 0.0 {
+                let value = T::sum(&columns.values[first..read], cell, gene, strict, report)?;
+                if value != T::default() {
                     columns.row_idx[write] = gene;
                     columns.values[write] = value;
                     write += 1;

@@ -5,7 +5,7 @@
 //! * `/X` as a sparse group (`encoding-type` = `csr_matrix` / `csc_matrix`,
 //!   or the legacy `h5sparse_format` attribute) or as a dense 2-D dataset.
 //!   Index arrays may be int32 or int64; data may be any integer or float
-//!   type (converted to `f32` by HDF5).
+//!   type with checked conversion to the requested output type.
 //! * `obs` / `var` index resolved through the group's `_index` attribute
 //!   (anndata >= 0.7), with conventional names as fallback.
 //! * String columns stored as variable- or fixed-length string datasets,
@@ -39,13 +39,13 @@ pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
 }
 
 #[cfg(not(feature = "h5ad"))]
-pub(crate) fn read_all(
+pub(crate) fn read_all<T: crate::Scalar>(
     path: &Path,
     _strict: bool,
     _source: &H5adSource,
     _columns: &crate::GeneColumns,
     _limits: ReadLimits,
-) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
+) -> ScioResult<(InputMetadata, SoaCscMatrix<T>)> {
     Err(ScioError::new(
         ErrorCode::FeatureDisabled,
         "h5ad feature is disabled for this build",
@@ -203,13 +203,13 @@ mod imp {
         "symbol",
     ];
 
-    pub(crate) fn read_all(
+    pub(crate) fn read_all<T: crate::Scalar>(
         path: &Path,
         strict: bool,
         which: &H5adSource,
         columns: &crate::GeneColumns,
         limits: ReadLimits,
-    ) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
+    ) -> ScioResult<(InputMetadata, SoaCscMatrix<T>)> {
         let file = open(path)?;
         let mut report = IngestReport::default();
         let (matrix_path, var_path) = matrix_and_var_paths(which);
@@ -552,19 +552,19 @@ mod imp {
         matrix_dimensions(&shape, true, limits, source)
     }
 
-    fn read_dense_x(
+    fn read_dense_x<T: crate::Scalar>(
         dataset: &Dataset,
         shape: (usize, usize),
         strict: bool,
         source: &Path,
         report: &mut IngestReport,
         limits: ReadLimits,
-    ) -> ScioResult<SoaCscMatrix> {
+    ) -> ScioResult<SoaCscMatrix<T>> {
         const TARGET_BLOCK_BYTES: usize = 8 * 1024 * 1024;
 
         let (n_cells, n_genes) = shape;
         if n_cells != 0 {
-            check_read_buffer(n_genes, size_of::<f32>(), limits, source)?;
+            check_read_buffer(n_genes, size_of::<u64>(), limits, source)?;
         }
         if n_cells == 0 || n_genes == 0 {
             return SoaCscMatrix::try_from_csc(
@@ -581,7 +581,7 @@ mod imp {
         let mut values = Vec::new();
         col_ptr.push(0);
 
-        let row_bytes = n_genes * size_of::<f32>();
+        let row_bytes = n_genes * size_of::<u64>();
         let block_bytes = TARGET_BLOCK_BYTES.min(limits.max_hdf5_dataset_bytes);
         let mut block_rows = (block_bytes / row_bytes).max(1);
         if let Some(chunk_rows) = dataset.chunk().and_then(|dims| dims.first().copied())
@@ -595,16 +595,17 @@ mod imp {
         // canonical CSC column with already ordered gene indices.
         for start in (0..n_cells).step_by(block_rows) {
             let end = start + block_rows.min(n_cells - start);
-            let block = dataset
-                .read_slice_2d::<f32, _>((start..end, 0..n_genes))
-                .map_err(|e| hdf5_err(e, source))?;
-            let block_values = block
-                .as_slice()
-                .filter(|values| values.len() == (end - start) * n_genes)
-                .ok_or_else(|| parse_err("invalid dense matrix block layout", source))?;
+            let block_values = crate::numeric::read_dense::<T>(
+                dataset,
+                start..end,
+                0..n_genes,
+                strict,
+                report,
+                source,
+            )?;
             for (offset, row) in block_values.chunks_exact(n_genes).enumerate() {
                 for (gene, &value) in row.iter().enumerate() {
-                    if value == 0.0 {
+                    if value == T::default() {
                         continue;
                     }
                     if !value.is_finite() {

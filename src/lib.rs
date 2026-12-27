@@ -8,6 +8,8 @@ pub mod error;
 pub mod formats;
 mod input_source;
 mod limits;
+mod numeric;
+pub use numeric::Scalar;
 pub mod model;
 pub mod normalize;
 mod text_input;

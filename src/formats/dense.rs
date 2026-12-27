@@ -68,12 +68,12 @@ pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
 }
 
 /// Single-pass entry point used by [`Reader::read_all`].
-pub(crate) fn parse_dense_full(
+pub(crate) fn parse_dense_full<T: crate::Scalar>(
     path: &Path,
     strict: bool,
     limits: ReadLimits,
     options: DenseOptions,
-) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
+) -> ScioResult<(InputMetadata, SoaCscMatrix<T>)> {
     let parsed = parse_dense(path, strict, limits, options)?;
     let metadata = InputMetadata {
         var_index: None,
@@ -143,21 +143,21 @@ pub(crate) fn read_shape(
 }
 
 #[derive(Debug)]
-struct ParsedDense {
+struct ParsedDense<T> {
     gene_ids: Vec<String>,
     gene_symbols: Vec<String>,
     barcodes: Vec<String>,
-    matrix: SoaCscMatrix,
+    matrix: SoaCscMatrix<T>,
     report: IngestReport,
     cell_major: bool,
 }
 
-fn parse_dense(
+fn parse_dense<T: crate::Scalar>(
     path: &Path,
     strict: bool,
     limits: ReadLimits,
     options: DenseOptions,
-) -> ScioResult<ParsedDense> {
+) -> ScioResult<ParsedDense<T>> {
     let mut records = Records::open(path, limits)?;
     let (header, header_record) = read_header(&mut records, options, path, limits)?;
     let cell_major = header.cell_major;
@@ -179,7 +179,7 @@ fn parse_dense(
         }
     }
     // (cell, gene, value) triplets, sorted into CSC at the end.
-    let mut triplets: Vec<(u32, u32, f32)> = Vec::new();
+    let mut triplets: Vec<(u32, u32, T)> = Vec::new();
 
     let width = header.width;
 
@@ -204,7 +204,15 @@ fn parse_dense(
         }
         for column_index in 0..width {
             let token = tokens.next().unwrap_or_default();
-            match parse_value(token, path, row.line, column_index + 2, strict, options)? {
+            match parse_value(
+                token,
+                path,
+                row.line,
+                column_index + 2,
+                strict,
+                options,
+                &mut report,
+            )? {
                 ValueOutcome::Zero => {}
                 ValueOutcome::Missing => report.missing_values += 1,
                 ValueOutcome::NonFinite => report.dropped_non_finite += 1,
@@ -245,36 +253,30 @@ fn parse_dense(
     })
 }
 
-enum ValueOutcome {
+enum ValueOutcome<T> {
     Zero,
     Missing,
     NonFinite,
-    Finite(f32),
+    Finite(T),
 }
 
-fn parse_value(
+fn parse_value<T: crate::Scalar>(
     token: &str,
     path: &Path,
     line: usize,
     col: usize,
     strict: bool,
     options: DenseOptions,
-) -> ScioResult<ValueOutcome> {
+    report: &mut IngestReport,
+) -> ScioResult<ValueOutcome<T>> {
     if token.is_empty() {
         return match options.missing_values {
             MissingValuePolicy::Reject => Err(missing_value_error(path, line, col)),
             MissingValuePolicy::TreatAsZero => Ok(ValueOutcome::Missing),
         };
     }
-    let val: f32 = token.parse().map_err(|_| {
-        ScioError::new(
-            ErrorCode::ParseError,
-            format!(
-                "line {} col {}: invalid numeric token `{}`",
-                line, col, token
-            ),
-        )
-        .with_path(path.to_path_buf())
+    let val = crate::numeric::token::<T>(token, false, strict, report).map_err(|e| {
+        ScioError::new(e.code, format!("line {line} col {col}: {}", e.message)).with_path(path)
     })?;
     if !val.is_finite() {
         if strict {
@@ -289,7 +291,7 @@ fn parse_value(
         }
         return Ok(ValueOutcome::NonFinite);
     }
-    if val == 0.0 {
+    if val == T::default() {
         Ok(ValueOutcome::Zero)
     } else {
         Ok(ValueOutcome::Finite(val))
