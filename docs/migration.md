@@ -26,27 +26,6 @@ tree. A Cargo patch alone cannot satisfy a 0.2 or 0.3 version constraint.
   for repeated text metadata requests, or reuse one typed read for validation
   and processing. The cache tracks filesystem metadata, not a content digest.
 
-## kira-matrix
-
-The [migration patch](kira-matrix.patch) targets 00b9b15. From that checkout,
-with the two repositories side by side, run
-
-~~~sh
-git apply --check ../kira-scio/docs/kira-matrix.patch
-git apply ../kira-scio/docs/kira-matrix.patch
-cargo test -p kira-matrix --no-default-features --features kira --test workspace --test interoperability
-~~~
-
-The patch detaches crates/kira-scio from the workspace and routes the
-optional dependency to this crate. It leaves the old source files on disk.
-Retire the embedded copy after reviewing local changes and redirect any
-release jobs that publish it. src/integration.rs constructs a borrowed
-SparseView with shape (genes, cells) and Layout::Csc. This validates the
-arrays and does not copy them. In tests/workspace.rs, take views through
-integration::scio and expect validation errors for negative counts and
-parse errors for decimal count tokens. Keep the explicit F32 CLI path for
-floating-point analysis. Use the typed reader before exact integer reductions.
-
 ## kira-scg
 
 Replace the 0.3 dependency while retaining default-features = false.
