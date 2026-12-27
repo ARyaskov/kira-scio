@@ -6,7 +6,8 @@ Build the audit example in the project checkout.
 cargo build --release --example verify_matrix --features h5ad,tenx-h5
 ```
 
-Run the Python comparisons from an environment with SciPy, AnnData and Scanpy.
+For the Python comparisons, use Python 3.14 and install the CI requirements
+with `python -m pip install -r tests/requirements-interop.txt`.
 The runner prints package versions and the path and mode of each executed
 comparison. It creates the synthetic inputs in a temporary directory.
 

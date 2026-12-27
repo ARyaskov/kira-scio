@@ -1,0 +1,8 @@
+# Python 3.14 matches the published h5py 3.16 wheels.
+anndata==0.14.0
+h5py==3.16.0
+numpy==2.5.5
+pandas==3.1.2
+scanpy==1.13.1
+scipy==1.18.1
+zarr==3.5.0

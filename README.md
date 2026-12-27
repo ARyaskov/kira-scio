@@ -228,12 +228,15 @@ cargo run --release --example mtx_throughput   # synthetic 10x MTX, prints MB/s 
 Integration tests write only under a per-test scratch directory that is removed
 on drop. Cross-format tests check CSC coordinates, feature filtering and QC
 against fixed expected results. Property tests include fractional MTX counts
-checked against exact integer sums. The CI workflow covers Linux and macOS,
-formatting, lint, and HDF5 fixture structure. The MSRV workflow takes the
-minimum Rust version from `Cargo.toml` and runs the default and all-feature
-test suites with that toolchain.
-CI also runs `cargo deny --all-features --locked check advisories` against
-a fresh Cargo lockfile and the current RustSec advisory database.
+checked against exact integer sums.
+
+[CI](.github/workflows/ci.yml) runs the minimum Rust version declared in
+`Cargo.toml` on Linux and stable Rust on Linux, macOS and Windows. It checks
+formatting, Clippy, documentation, individual features, debug and release
+tests, the packaged crate and the committed lockfile against RustSec.
+The [reference comparisons](scripts/validate_science.md) exercise SciPy,
+Scanpy, AnnData, Zarr, Seurat and Bioconductor. CI also regenerates the
+HDF5 fixtures and compares their structure, attributes and values.
 
 ### Ingestion benchmarks
 

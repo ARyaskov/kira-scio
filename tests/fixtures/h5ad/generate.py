@@ -19,6 +19,9 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
+# Preserve the nullable index encoding exercised by the committed fixtures.
+ad.settings.allow_write_nullable_strings = True
+
 out = sys.argv[1] if len(sys.argv) > 1 else "."
 X = np.array([[5, 0, 1], [0, 3, 0]], dtype=np.float32)
 obs = pd.DataFrame(index=["AAAC-1", "AAAG-1"])
@@ -26,7 +29,19 @@ var = pd.DataFrame({"gene_symbols": ["A", "B", "C"]}, index=["ENSG1", "ENSG2", "
 
 
 def write(name, adata):
-    adata.write_h5ad(f"{out}/{name}.h5ad")
+    path = f"{out}/{name}.h5ad"
+    adata.write_h5ad(path)
+    # AnnData 0.14 writes plain string indices by default. Exercise its
+    # nullable array serializer explicitly for these layout-specific cases.
+    with h5py.File(path, "r+") as file:
+        for axis in ("obs", "var", "raw/var"):
+            if axis in file:
+                group = file[axis]
+                key = group.attrs["_index"]
+                if isinstance(group[key], h5py.Dataset):
+                    labels = group[key].asstr()[()]
+                    del group[key]
+                    ad.io.write_elem(group, key, pd.array(labels, dtype="str"))
 
 
 # Modern anndata layouts: index and string columns are nullable-string-array groups.

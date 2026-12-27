@@ -59,8 +59,11 @@ Synthetic cases included multimodal MEX and 10x HDF5, three AnnData
 storage layouts, distinct raw and layer axes, fractional values and exact
 integer cases. Corruption controls check the comparator itself. Seurat
 6.0.1 and Matrix 1.7.6 matched the synthetic compressed MEX for the whole
-matrix and the RNA subset. Zarr conversion was checked through AnnData
+matrix and the RNA subset. On the same input, scuttle 1.24.0 with
+SingleCellExperiment 1.36.0 matched cell totals, detection counts,
+top-feature fractions and mitochondrial fractions in both modes.
+Zarr conversion was checked through AnnData
 and the Rust counts reader. Loom and single-assay alevin-fry coverage
-uses local generated fixtures. No real PBMC 10k, CITE-seq, mixed-species
-or scuttle result is claimed. These checks validate ingestion semantics.
+uses local generated fixtures. Real PBMC 10k, CITE-seq and mixed-species
+inputs remain untested. These checks validate ingestion semantics.
 They do not establish the biological meaning of an undocumented matrix.

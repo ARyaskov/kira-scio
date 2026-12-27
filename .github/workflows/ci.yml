@@ -4,113 +4,180 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      revision:
+        description: Full commit verified by the release preflight
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  group: scio-ci-${{ inputs.revision && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: stable
+  CARGO_NET_RETRY: 3
+  RUST_BACKTRACE: 1
   RUSTFLAGS: -D warnings
 
 jobs:
   lint:
-    name: fmt + clippy
+    name: Formatting, Clippy and documentation
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
-      - name: Install Rust and lint components
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-      - name: Install HDF5
+      - name: Install lint tools
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - &hdf5
+        name: Install HDF5 on Linux
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libhdf5-dev
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo clippy --all-features --all-targets -- -D warnings
+      - &cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ github.job }}
+          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+      - run: cargo +stable fmt --all --check
+      - run: cargo +stable clippy --locked --no-default-features --all-targets -- -D warnings
+      - run: cargo +stable clippy --locked --all-features --all-targets -- -D warnings
+      - name: Check individual feature combinations
+        run: |
+          for feature in hdf5 h5ad tenx-h5; do
+            cargo +stable check --locked --all-targets --features "$feature"
+          done
+      - run: cargo +stable doc --locked --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  msrv:
+    name: Test minimum supported Rust
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - *checkout
+      - *hdf5
+      - name: Install exact minimum from Cargo.toml
+        run: |
+          msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')
+          rustup toolchain install "$msrv" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
+      - *cache
+      - run: rustc --version --verbose
+      - run: cargo test --locked --no-default-features
+      - run: cargo test --locked --all-features
 
   test:
-    name: test (${{ matrix.os }}, ${{ matrix.features }})
+    name: Test (${{ matrix.os }})
+    needs: lint
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        features: [default, all]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install stable Rust
+      - *checkout
+      - &stable
+        name: Install current stable Rust
         run: rustup toolchain install stable --profile minimal
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install HDF5 (Linux)
-        if: matrix.features == 'all' && runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libhdf5-dev
-      - name: Install HDF5 (macOS)
-        if: matrix.features == 'all' && runner.os == 'macOS'
+      - *cache
+      - run: rustc +stable --version --verbose
+      - run: cargo +stable test --locked
+      - *hdf5
+      - name: Install HDF5 on macOS
+        if: runner.os == 'macOS'
         run: |
           brew install hdf5
           echo "HDF5_DIR=$(brew --prefix hdf5)" >> "$GITHUB_ENV"
-      - name: Test (default features)
-        if: matrix.features == 'default'
-        run: cargo test
-      - name: Test (all features)
-        if: matrix.features == 'all'
-        run: cargo test --all-features
+      - name: Install HDF5 on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install hdf5:x64-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $root = Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed/x64-windows'
+          "HDF5_DIR=$root" >> $env:GITHUB_ENV
+          (Join-Path $root 'bin') >> $env:GITHUB_PATH
+      - run: cargo +stable build --locked --all-features --all-targets
+      - run: cargo +stable test --locked --all-features
+      - run: cargo +stable test --locked --release --all-features --all-targets
 
   rustsec:
     name: Audit Rust dependencies
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install cargo-deny
-        run: cargo install cargo-deny --locked --version '=0.22.3'
-      - name: Check RustSec advisories for all features
-        run: |
-          cargo generate-lockfile
-          cargo deny --all-features --locked check --show-stats advisories
+      - *checkout
+      - *stable
+      - run: cargo +stable install cargo-deny --locked --version '=0.22.3'
+      - run: cargo +stable deny --all-features --locked check --show-stats advisories
 
-  fixtures:
-    name: fixtures are reproducible
+  python:
+    name: HDF5 fixtures, Scanpy, AnnData and Zarr
+    needs: lint
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
+      - *stable
+      - *hdf5
+      - *cache
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
-      - run: pip install anndata h5py numpy scipy
-      - name: Regenerate and compare structure
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: tests/requirements-interop.txt
+      - run: python -m pip install -r tests/requirements-interop.txt
+      - run: python .github/scripts/verify_fixtures.py
+      - &reader
+        name: Build reference comparison executable
+        run: cargo +stable build --locked --all-features --example verify_matrix
+      - run: python scripts/validate_science.py compare target/debug/examples/verify_matrix
+      - run: python tests/zarr_to_h5ad.py
+        env:
+          SCIO_VERIFY_MATRIX: target/debug/examples/verify_matrix
+
+  r:
+    name: Seurat and Bioconductor
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *stable
+      - *hdf5
+      - *cache
+      - *reader
+      - uses: r-lib/actions/setup-r@1e03434f9fdf4224c0fdecbfa86c12cc9505979a # v2
+        with:
+          use-public-rspm: true
+      - name: Install reference packages
         run: |
-          fixtures=$(mktemp -d "$RUNNER_TEMP/fixtures.XXXXXX")
-          mkdir "$fixtures/h5ad" "$fixtures/tenx_h5"
-          python tests/fixtures/h5ad/generate.py "$fixtures/h5ad"
-          python tests/fixtures/tenx_h5/generate.py "$fixtures/tenx_h5"
-          python - "$fixtures" <<'PY'
-          import h5py, pathlib, sys
-          def layout(p):
-              out = []
-              with h5py.File(p) as f:
-                  def visit(name, obj):
-                      kind = "D" if isinstance(obj, h5py.Dataset) else "G"
-                      extra = f"{obj.dtype}{obj.shape}" if kind == "D" else ""
-                      out.append((name, kind, extra, tuple(sorted(obj.attrs.keys()))))
-                  f.visititems(visit)
-              return sorted(out)
-          bad = 0
-          for kind in ("h5ad", "tenx_h5"):
-              for p in sorted((pathlib.Path("tests/fixtures") / kind).glob("*.h5*")):
-                  q = pathlib.Path(sys.argv[1]) / kind / p.name
-                  if not q.exists() or layout(p) != layout(q):
-                      print("fixture drift:", p); bad += 1
-          sys.exit(1 if bad else 0)
-          PY
+          sudo apt-get install -y libcurl4-openssl-dev libglpk40 libxml2-dev libssl-dev libgsl-dev
+          Rscript -e 'install.packages(c("BiocManager", "Seurat"))
+            BiocManager::install(c("SingleCellExperiment", "scuttle"), ask = FALSE, update = FALSE)'
+      - name: Compare all modalities and RNA with R
+        run: |
+          python3 scripts/validate_science.py fixtures "$RUNNER_TEMP/mex"
+          Rscript scripts/validate_seurat.R target/debug/examples/verify_matrix "$RUNNER_TEMP/mex/gzip"
+
+  package:
+    name: Verify release package
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *stable
+      - *hdf5
+      - run: cargo +stable package --locked --all-features --package kira-scio
