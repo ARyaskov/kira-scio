@@ -238,6 +238,19 @@ The [reference comparisons](scripts/validate_science.md) exercise SciPy,
 Scanpy, AnnData, Zarr, Seurat and Bioconductor. CI also regenerates the
 HDF5 fixtures and compares their structure, attributes and values.
 
+### Publishing
+
+The [publish workflow](.github/workflows/publish.yml) accepts stable tags
+such as `v0.4.0` or `0.4.0` on a tag push or a published GitHub release.
+For a manual retry, run it from `main` with the existing tag. The tag must
+identify a commit reachable from `main` whose package name and version match.
+CI runs on that exact commit. The publish job checks the tag again and skips
+versions already present on crates.io, including yanked versions.
+
+Trusted Publishing uses the GitHub repository `ARyaskov/kira-scio`,
+workflow `publish.yml` and environment `crates-io`. Only the publish job
+requests an OIDC token. No long-lived registry token is required.
+
 ### Ingestion benchmarks
 
 See the [validation report](docs/validation.md) for measured regressions,

@@ -46,6 +46,7 @@ jobs:
         with:
           key: ${{ github.job }}
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name == 'push' }}
+      - run: python3 .github/scripts/test_release.py
       - run: cargo +stable fmt --all --check
       - run: cargo +stable clippy --locked --no-default-features --all-targets -- -D warnings
       - run: cargo +stable clippy --locked --all-features --all-targets -- -D warnings

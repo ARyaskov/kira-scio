@@ -2,88 +2,91 @@ name: Publish to crates.io
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+      - '[0-9]*.[0-9]*.[0-9]*'
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing stable release tag on main
+        required: true
+        type: string
 
-permissions: {}
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name }}
+  group: crates-io-tag-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 env:
-  CARGO_TERM_COLOR: always
-  RUSTUP_TOOLCHAIN: stable
-  RUSTFLAGS: -D warnings
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  publish:
-    name: Verify and publish crate
+  prepare:
+    name: Check tag, ancestry and registry
     if: >-
       github.repository == 'ARyaskov/kira-scio' &&
-      startsWith(github.ref, 'refs/tags/v') &&
-      !github.event.deleted && !github.event.release.prerelease
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.ref_type == 'tag' &&
+        ((github.event_name == 'release' && !github.event.release.prerelease) ||
+         (github.event_name == 'push' && !github.event.deleted))))
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      id-token: write # Exchange the GitHub OIDC identity for a crates.io token.
+    timeout-minutes: 5
+    outputs:
+      revision: ${{ steps.check.outputs.revision }}
+      version: ${{ steps.check.outputs.version }}
+      available: ${{ steps.check.outputs.available }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check release tag and registry
-        id: release
+      - id: check
         env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          git merge-base --is-ancestor HEAD refs/remotes/origin/main
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          import tomllib
-          from urllib.request import urlopen
+          EXPECTED_REVISION: ${{ github.event_name != 'workflow_dispatch' && github.sha || '' }}
+        run: python3 .github/scripts/check_release.py
 
-          with open("Cargo.toml", "rb") as manifest:
-              package = tomllib.load(manifest)["package"]
-          version = package["version"]
-          if package["name"] != "kira-scio":
-              raise SystemExit("Expected the kira-scio package")
-          if os.environ["RELEASE_TAG"] != f"v{version}" or not re.fullmatch(
-              r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version
-          ):
-              raise SystemExit("Release tag must match the stable version in Cargo.toml")
+  verify:
+    needs: prepare
+    if: needs.prepare.outputs.available == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      revision: ${{ needs.prepare.outputs.revision }}
 
-          with urlopen("https://index.crates.io/ki/ra/kira-scio", timeout=30) as index:
-              published = any(json.loads(line)["vers"] == version for line in index)
-          if published:
-              print(f"kira-scio {version} is already present in the registry")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print(f"publish={str(not published).lower()}", file=output)
-          PY
-      - name: Verify release
-        if: steps.release.outputs.publish == 'true'
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-          sudo apt-get update
-          sudo apt-get install -y libhdf5-dev
-          cargo generate-lockfile
-          cargo fmt --all --check
-          cargo clippy --locked --all-features --all-targets -- -D warnings
-          cargo test --locked --no-default-features
-          cargo test --locked --all-features
-          cargo install cargo-deny --locked --version '=0.22.3'
-          cargo deny --all-features --locked check --show-stats advisories
-          cargo package --locked --all-features
-      - name: Authenticate to crates.io
-        if: steps.release.outputs.publish == 'true'
+  publish:
+    name: Publish verified crate
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
+    concurrency:
+      group: crates-io-version-${{ needs.prepare.outputs.version }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.revision }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - name: Recheck tag and availability under the version lock
+        id: check
+        env:
+          EXPECTED_REVISION: ${{ needs.prepare.outputs.revision }}
+          PUBLISHING: 'true'
+        run: python3 .github/scripts/check_release.py
+      - name: Exchange GitHub OIDC identity for a short-lived token
+        if: steps.check.outputs.available == 'true'
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-      - name: Publish crate
-        if: steps.release.outputs.publish == 'true'
+      - name: Publish the package already verified by CI
+        if: steps.check.outputs.available == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked --all-features
+        run: cargo +stable publish --locked --registry crates-io --package kira-scio --all-features --no-verify
