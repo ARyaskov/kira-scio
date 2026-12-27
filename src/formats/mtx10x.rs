@@ -25,6 +25,33 @@ pub struct MtxDatasetPaths {
     pub barcodes: Option<PathBuf>,
 }
 
+fn is_alevin(matrix: &Path) -> bool {
+    matches!(
+        matrix.file_name().and_then(|n| n.to_str()),
+        Some("quants_mat.mtx" | "quants_mat.mtx.gz")
+    )
+}
+
+fn validate_alevin_axes(
+    ds: &MtxDatasetPaths,
+    genes: usize,
+    cells: usize,
+    rows: usize,
+    cols: usize,
+) -> ScioResult<bool> {
+    if !is_alevin(&ds.matrix) {
+        return Ok(false);
+    }
+    if genes != cols || cells != rows {
+        return Err(ScioError::new(
+            ErrorCode::DimensionMismatch,
+            "expected one column per gene and one row per barcode; split USA assays first",
+        )
+        .with_path(&ds.matrix));
+    }
+    Ok(true)
+}
+
 pub fn contains_mtx_dataset(path: &Path) -> ScioResult<bool> {
     if !path.is_dir() {
         return Ok(false);
@@ -84,7 +111,14 @@ pub(crate) fn read_mtx<T: crate::Scalar>(
     let swapped_fit = gene_ids.len() == parsed.n_cells
         && barcodes.len() == parsed.n_genes
         && parsed.n_genes != parsed.n_cells;
-    if both_label_files && !declared_fit && swapped_fit {
+    if validate_alevin_axes(
+        ds,
+        gene_ids.len(),
+        barcodes.len(),
+        parsed.n_genes,
+        parsed.n_cells,
+    )? || (both_label_files && !declared_fit && swapped_fit)
+    {
         parsed.transpose();
         report.transposed = true;
     }
@@ -150,7 +184,9 @@ pub(crate) fn read_mtx<T: crate::Scalar>(
         provenance: Provenance {
             expression_scale: Default::default(),
             scale_evidence: Default::default(),
-            dialect: if ds.features.is_some() {
+            dialect: if is_alevin(&ds.matrix) {
+                "alevin-fry"
+            } else if ds.features.is_some() {
                 "mtx-v3"
             } else if ds.genes.is_some() {
                 "mtx-v2"
@@ -229,7 +265,7 @@ pub(crate) fn read_shape(
     if let (Some(nf), Some(nb)) = (n_feature_labels, n_barcode_labels) {
         let declared_fit = nf == n_genes && nb == n_cells;
         let swapped_fit = nf == n_cells && nb == n_genes && n_genes != n_cells;
-        if !declared_fit && swapped_fit {
+        if validate_alevin_axes(&ds, nf, nb, n_genes, n_cells)? || (!declared_fit && swapped_fit) {
             std::mem::swap(&mut n_genes, &mut n_cells);
         }
     }
@@ -845,6 +881,27 @@ pub(crate) fn resolve_dataset(path: &Path, shared: bool) -> ScioResult<MtxDatase
         })?
     };
 
+    if is_alevin(&matrix) {
+        let label = |name: &str| {
+            lookup(name).ok_or_else(|| {
+                ScioError::new(
+                    ErrorCode::MissingFile,
+                    format!("missing alevin-fry label file {name}"),
+                )
+                .with_path(&matrix)
+            })
+        };
+        let genes = Some(label("quants_mat_cols.txt")?);
+        let barcodes = Some(label("quants_mat_rows.txt")?);
+        return Ok(MtxDatasetPaths {
+            input_dir,
+            prefix: None,
+            matrix,
+            features: None,
+            genes,
+            barcodes,
+        });
+    }
     let features = lookup("features.tsv");
     let genes = lookup("genes.tsv");
     let barcodes = lookup("barcodes.tsv");

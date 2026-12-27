@@ -726,3 +726,33 @@ fn scanpy_index_is_distinct_from_gene_ids() {
     assert_eq!(md.gene_symbols, ["001", "002", "003"]);
     assert_eq!(md.gene_ids, ["ENSG1", "ENSG2", "ENSG3"]);
 }
+
+#[test]
+fn aligned_count_layers_share_the_same_axes() {
+    use kira_scio::H5adSource;
+    let layers = Reader::new(fixture("raw_layer"))
+        .read_layers::<u64>(&[H5adSource::RawX, H5adSource::Layer("counts".into())])
+        .unwrap();
+    assert_eq!(layers[0].matrix.values(), layers[1].matrix.values());
+}
+
+#[test]
+fn layers_with_reordered_identifiers_are_rejected() {
+    use hdf5::types::FixedAscii;
+    use kira_scio::H5adSource;
+    let dir = common::temp_dir("reordered_raw");
+    let path = dir.join("raw.h5ad");
+    std::fs::copy(fixture("raw_layer"), &path).unwrap();
+    {
+        let f = hdf5::File::open_rw(&path).unwrap();
+        let ids = ["ENSG3", "ENSG2", "ENSG1"].map(|s| FixedAscii::<8>::from_ascii(s).unwrap());
+        f.new_dataset_builder()
+            .with_data(&ids)
+            .create("raw/var/gene_ids")
+            .unwrap();
+    }
+    let e = Reader::new(&path)
+        .read_layers::<f64>(&[H5adSource::X, H5adSource::RawX])
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::DimensionMismatch);
+}

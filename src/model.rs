@@ -844,7 +844,7 @@ pub struct Provenance {
     pub gene_symbol_column: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct InputMetadata {
     pub format: String,
     pub n_cells: usize,

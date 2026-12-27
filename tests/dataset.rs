@@ -47,3 +47,26 @@ fn bd_does_not_select_another_sample_by_rank() {
         ErrorCode::ValidationError
     );
 }
+
+#[test]
+fn alevin_square_input_is_cells_by_genes_and_requires_matching_labels() {
+    let d = temp_dir("alevin");
+    let path = d.file(
+        "quants_mat.mtx",
+        "%%MatrixMarket matrix coordinate integer general\n2 2 2\n1 2 7\n2 1 3\n",
+    );
+    let reader = Reader::new(path);
+    assert!(reader.read_all().is_err());
+    d.file("quants_mat_cols.txt", "G2\nG1\n");
+    d.file("quants_mat_rows.txt", "C2\nC1\n");
+    assert_eq!(reader.read_shape().unwrap(), (2, 2));
+    let data = reader.read_typed::<u32>().unwrap();
+    assert_eq!(data.metadata.gene_ids, ["G2", "G1"]);
+    assert_eq!(data.metadata.barcodes, ["C2", "C1"]);
+    assert_eq!(data.matrix.row_idx(), [1, 0]);
+    assert_eq!(data.matrix.values(), [7, 3]);
+    assert!(data.metadata.report.transposed);
+    d.file("quants_mat_cols.txt", "G2\n");
+    assert!(reader.read_shape().is_err());
+    assert!(reader.with_strict(false).read_all().is_err());
+}

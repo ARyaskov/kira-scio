@@ -24,9 +24,6 @@ categories = [
 name = "kira_scio"
 path = "src/lib.rs"
 
-# `loom` is reserved for a future reader; the current `formats::loom` module
-# is a placeholder that returns FeatureDisabled regardless of the flag.
-
 [dependencies]
 flate2 = { version = "1", features = ["zlib-rs"] }
 unicode-normalization = "0.1"

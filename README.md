@@ -10,7 +10,7 @@
   - Dense TSV/CSV (`.tsv/.csv`, gz supported), gene-major or cell-major by header label
   - H5AD (feature `h5ad`)
   - 10x Cell Ranger HDF5 `*_feature_bc_matrix.h5`, v2 and v3 layouts (feature `tenx-h5`)
-  - loom (optional placeholder)
+  - Loom matrix and named layers (feature `hdf5`)
 - Unified canonical model:
   - features × cells in storage, with shape probes returning `(n_cells, n_genes)`
   - sparse CSC (SoA layout), canonical form: rows strictly increasing within a column, duplicate coordinates summed, no explicit zeros
@@ -186,6 +186,21 @@ Test fixtures live in `tests/fixtures/h5ad` and are regenerated with `python3 te
 The banner is validated: `matrix coordinate {integer|real|pattern} general` is accepted (`pattern` entries count as 1); `array`, `complex` and non-`general` symmetry are `UnsupportedFormat`. A missing banner is an error in strict mode and means `real general` in lenient mode. Entries are parsed on bytes with a reused buffer; the canonical sort is skipped when entries already arrive column-major, as Cell Ranger and SciPy write them.
 
 A directory must hold a single prefixed dataset; to read one of several (`A_matrix.mtx`, `B_matrix.mtx`), pass the matrix file itself.
+
+## Other inputs and aligned layers
+
+Use the explicit `quants_mat.mtx[.gz]` file for a single-assay
+[alevin-fry](https://alevin-fry.readthedocs.io/en/latest/) export. Rows are cells,
+columns are genes, and both matching label files are required. Split USA
+outputs before import. This reader does not interpret quant.json or classify
+splicing states. For STARsolo use the MEX triplet for one selected assay.
+
+Enable `hdf5` for Loom. Select `matrix` with `H5adSource::X` or a named
+layer with `H5adSource::Layer`. Graphs and legacy XML encodings are outside
+this reader. For Loom and H5AD, `read_layers::<u64>(&sources)` checks
+ordered axes and returns one matrix per request. It reads each source
+individually. Read differing raw and filtered axes separately.
+For local AnnData Zarr stores see the [conversion bridge](docs/zarr-import.md).
 
 ## Format detection
 

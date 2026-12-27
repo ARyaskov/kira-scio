@@ -246,7 +246,12 @@ impl Reader {
             DetectedFormat::TenxH5 => {
                 crate::formats::tenx_h5::read_shape(&self.input, self.options.strict, self.limits)?
             }
-            DetectedFormat::Loom => crate::formats::loom::read_shape(&self.input)?,
+            DetectedFormat::Loom => crate::formats::loom::read_shape(
+                &self.input,
+                &self.options.h5ad_source,
+                self.options.strict,
+                self.limits,
+            )?,
         };
         self.check_types(probe.feature_types.as_deref(), probe.n_genes)?;
         let n_genes = match (&self.options.feature_types, probe.feature_types.as_ref()) {
@@ -312,6 +317,49 @@ impl Reader {
         let (mut metadata, matrix) = self.load::<T>(&self.resolve_source()?)?;
         (metadata.stats, metadata.marginals) = Marginals::summarize(&matrix, &self.qc);
         Ok(CanonicalData { metadata, matrix })
+    }
+
+    /// Read aligned H5AD or Loom layers in request order. Every selected
+    /// matrix must have the same ordered feature and cell identities.
+    pub fn read_layers<T: crate::Scalar>(
+        &self,
+        sources: &[H5adSource],
+    ) -> ScioResult<Vec<CanonicalData<T>>> {
+        if !matches!(
+            self.detected_format()?,
+            DetectedFormat::H5ad | DetectedFormat::Loom
+        ) {
+            return Err(ScioError::new(
+                ErrorCode::UnsupportedFormat,
+                "layers require H5AD or Loom",
+            )
+            .with_path(&self.input));
+        }
+        let mut layers: Vec<CanonicalData<T>> = Vec::with_capacity(sources.len());
+        for source in sources {
+            let data = self
+                .clone()
+                .with_h5ad_source(source.clone())
+                .read_typed::<T>()?;
+            if let Some(first) = layers.first() {
+                let a = &first.metadata;
+                let b = &data.metadata;
+                if a.barcodes != b.barcodes
+                    || a.gene_ids != b.gene_ids
+                    || a.feature_types != b.feature_types
+                    || a.var_index != b.var_index
+                    || a.report.original_gene_ids != b.report.original_gene_ids
+                {
+                    return Err(ScioError::new(
+                        ErrorCode::DimensionMismatch,
+                        "layer axes differ; read separately and align by identifier",
+                    )
+                    .with_path(&self.input));
+                }
+            }
+            layers.push(data);
+        }
+        Ok(layers)
     }
 
     pub fn read_all(&self) -> ScioResult<CanonicalData> {
@@ -433,12 +481,12 @@ impl Reader {
             InputSource::TenxH5(path) => {
                 crate::formats::tenx_h5::read_all(path, strict, self.limits)?
             }
-            InputSource::Loom(path) => {
-                return Err(
-                    ScioError::new(ErrorCode::FeatureDisabled, "Loom input disabled")
-                        .with_path(path),
-                );
-            }
+            InputSource::Loom(path) => crate::formats::loom::read_all(
+                path,
+                strict,
+                &self.options.h5ad_source,
+                self.limits,
+            )?,
         };
         if metadata.n_cells != matrix.n_cells() || metadata.n_genes != matrix.n_genes() {
             return Err(ScioError::new(

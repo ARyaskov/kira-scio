@@ -213,6 +213,7 @@ mod hdf {
     ) -> ScioResult<Vec<T>> {
         convert(ds, rows, Some(cols), strict, report, source)
     }
+    #[cfg(any(feature = "h5ad", feature = "tenx-h5"))]
     pub(crate) fn read_block<T: Scalar>(
         ds: &Dataset,
         range: Range<usize>,
@@ -264,5 +265,5 @@ mod hdf {
 }
 #[cfg(any(feature = "h5ad", feature = "tenx-h5"))]
 pub(crate) use hdf::read_block;
-#[cfg(feature = "h5ad")]
+#[cfg(feature = "hdf5")]
 pub(crate) use hdf::read_dense;
