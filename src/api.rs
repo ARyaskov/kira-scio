@@ -587,8 +587,8 @@ impl Reader {
         if excluded == 0 {
             return Ok(());
         }
-        *matrix = matrix
-            .retain_genes(&keep)
+        matrix
+            .compact_rows(&keep)
             .map_err(|e| e.with_path(self.input.clone()))?;
         Self::filter_labels(metadata, &keep, matrix.n_genes());
         Ok(())

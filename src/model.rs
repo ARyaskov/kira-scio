@@ -179,8 +179,8 @@ impl<T: Scalar> SoaCscMatrix<T> {
             }
         }
         let mut col_ptr: Vec<u64> = Vec::with_capacity(self.n_cells + 1);
-        let mut row_idx: Vec<u32> = Vec::with_capacity(self.row_idx.len());
-        let mut values: Vec<T> = Vec::with_capacity(self.values.len());
+        let mut row_idx = Vec::new();
+        let mut values = Vec::new();
         col_ptr.push(0);
         for w in self.col_ptr.windows(2) {
             for k in w[0] as usize..w[1] as usize {
@@ -199,6 +199,45 @@ impl<T: Scalar> SoaCscMatrix<T> {
             row_idx,
             values,
         })
+    }
+
+    pub(crate) fn compact_rows(&mut self, keep: &[bool]) -> ScioResult<()> {
+        if keep.len() != self.n_genes {
+            return Err(ScioError::new(
+                ErrorCode::DimensionMismatch,
+                "feature mask length mismatch",
+            ));
+        }
+        let mut n = 0;
+        let map: Vec<_> = keep
+            .iter()
+            .map(|&k| {
+                if k {
+                    n += 1;
+                    n - 1
+                } else {
+                    u32::MAX
+                }
+            })
+            .collect();
+        let mut write = 0;
+        let mut start = 0;
+        for end in &mut self.col_ptr[1..] {
+            for i in start..*end as usize {
+                let gene = map[self.row_idx[i] as usize];
+                if gene != u32::MAX {
+                    self.row_idx[write] = gene;
+                    self.values[write] = self.values[i];
+                    write += 1;
+                }
+            }
+            start = *end as usize;
+            *end = write as u64;
+        }
+        self.row_idx.truncate(write);
+        self.values.truncate(write);
+        self.n_genes = n as usize;
+        Ok(())
     }
 
     /// Builds a canonical CSC matrix from `(cell, gene, value)` triplets,

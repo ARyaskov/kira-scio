@@ -3,6 +3,7 @@
 pub mod api;
 pub mod cache_paths;
 pub mod cli;
+mod columns;
 pub mod detect;
 pub mod error;
 pub mod formats;

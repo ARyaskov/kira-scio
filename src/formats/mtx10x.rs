@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use rustc_hash::FxHashSet;
 
 use super::{checked_feature_types, fix_length, log_report};
+use crate::columns::{CscBuffers, canonicalize_columns};
 use crate::error::{ErrorCode, ScioError, ScioResult};
 use crate::limits::{ReadLimits, check_limit};
 use crate::model::{
@@ -122,12 +123,14 @@ pub(crate) fn read_mtx<T: crate::Scalar>(
         &mut report,
     )?;
 
-    let matrix = SoaCscMatrix::from_triplets(
+    let mut columns = parsed.entries.finish(parsed.n_cells);
+    canonicalize_columns(&mut columns, strict, &mut report).map_err(|e| e.with_path(&ds.matrix))?;
+    let matrix = SoaCscMatrix::try_from_csc(
         parsed.n_cells,
         parsed.n_genes,
-        parsed.triplets,
-        strict,
-        &mut report,
+        columns.col_ptr,
+        columns.row_idx,
+        columns.values,
     )
     .map_err(|e| e.with_path(&ds.matrix))?;
     log_report(&ds.matrix, &report);
@@ -248,22 +251,92 @@ fn normalize_barcode_idx(idx: usize) -> String {
     crate::normalize::synth_barcode(idx)
 }
 
-/// Intermediate triplet form before canonicalization.
 struct ParsedMtx<T> {
     n_genes: usize,
     n_cells: usize,
-    /// `(col, row, value)` triplets in file order.
-    triplets: Vec<(u32, u32, T)>,
-    /// Repairs recorded while scanning the matrix file.
+    entries: Entries<T>,
     report: IngestReport,
 }
 
-impl<T> ParsedMtx<T> {
-    /// Swaps the gene and cell axes in place.
+impl<T: Scalar> ParsedMtx<T> {
     fn transpose(&mut self) {
+        self.entries.expand_columns();
         std::mem::swap(&mut self.n_genes, &mut self.n_cells);
-        for t in &mut self.triplets {
-            std::mem::swap(&mut t.0, &mut t.1);
+        std::mem::swap(
+            &mut self.entries.buffers.row_idx,
+            self.entries.cells.as_mut().unwrap(),
+        );
+    }
+}
+
+/// Ordered input goes directly into CSC. Materialize column indices only
+/// when a backwards jump or an axis swap requires stable redistribution.
+#[derive(Default)]
+struct Entries<T> {
+    buffers: CscBuffers<T>,
+    cells: Option<Vec<u32>>,
+}
+
+use crate::Scalar;
+impl<T: Scalar> Entries<T> {
+    fn expand_columns(&mut self) {
+        if self.cells.is_some() {
+            return;
+        }
+        let mut cells = Vec::with_capacity(self.buffers.values.len());
+        for (cell, &start) in self.buffers.col_ptr.iter().enumerate() {
+            let end = self
+                .buffers
+                .col_ptr
+                .get(cell + 1)
+                .copied()
+                .unwrap_or(self.buffers.values.len() as u64);
+            cells.extend(std::iter::repeat_n(cell as u32, (end - start) as usize));
+        }
+        self.cells = Some(cells);
+    }
+
+    fn push(&mut self, cell: usize, gene: u32, value: T) {
+        if cell + 1 < self.buffers.col_ptr.len() {
+            self.expand_columns();
+        }
+        let b = &mut self.buffers;
+        if let Some(cells) = &mut self.cells {
+            cells.push(cell as u32);
+        } else if cell >= b.col_ptr.len() {
+            b.col_ptr.resize(cell + 1, b.values.len() as u64);
+        }
+        b.row_idx.push(gene);
+        b.values.push(value);
+    }
+
+    fn finish(self, n: usize) -> CscBuffers<T> {
+        let mut b = self.buffers;
+        let Some(cells) = self.cells else {
+            b.col_ptr.resize(n + 1, b.values.len() as u64);
+            return b;
+        };
+        let mut ptr = vec![0u64; n + 1];
+        for &c in &cells {
+            ptr[c as usize + 1] += 1;
+        }
+        for i in 1..=n {
+            ptr[i] += ptr[i - 1];
+        }
+        let mut rows = vec![0; cells.len()];
+        let mut values = vec![T::default(); cells.len()];
+        for ((cell, row), value) in cells.into_iter().zip(b.row_idx).zip(b.values) {
+            let offset = &mut ptr[cell as usize];
+            rows[*offset as usize] = row;
+            values[*offset as usize] = value;
+            *offset += 1;
+        }
+        ptr.rotate_right(1);
+        ptr[0] = 0;
+        CscBuffers {
+            col_ptr: ptr,
+            row_idx: rows,
+            values,
         }
     }
 }
@@ -354,7 +427,7 @@ fn parse_matrix_market<T: crate::Scalar>(
     let mut n_cols = None::<usize>;
     let mut nnz_hint = None::<usize>;
     let mut entries_seen = 0usize;
-    let mut triplets: Vec<(u32, u32, T)> = Vec::new();
+    let mut entries = Entries::default();
     let mut report = IngestReport::default();
     let mut field: Option<MtxField> = None;
 
@@ -429,7 +502,14 @@ fn parse_matrix_market<T: crate::Scalar>(
                     })?;
                     limits.check_entries(hint, source)?;
                     nnz_hint = Some(hint);
-                    triplets.reserve(hint.min(MAX_RESERVED_ENTRIES));
+                    entries
+                        .buffers
+                        .row_idx
+                        .reserve(hint.min(MAX_RESERVED_ENTRIES));
+                    entries
+                        .buffers
+                        .values
+                        .reserve(hint.min(MAX_RESERVED_ENTRIES));
                 }
                 None if strict => return Err(header_err(source, line_no - 1)),
                 None => {}
@@ -505,7 +585,7 @@ fn parse_matrix_market<T: crate::Scalar>(
         if val == T::default() {
             report.explicit_zeros += 1;
         } else {
-            triplets.push((col as u32, row as u32, val));
+            entries.push(col, row as u32, val);
         }
     }
 
@@ -538,7 +618,7 @@ fn parse_matrix_market<T: crate::Scalar>(
     Ok(ParsedMtx {
         n_genes: rows,
         n_cells: cols,
-        triplets,
+        entries,
         report,
     })
 }
