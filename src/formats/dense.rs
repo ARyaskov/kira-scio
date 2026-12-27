@@ -48,6 +48,7 @@ pub(crate) fn parse_dense_full(
 ) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
     let parsed = parse_dense(path, strict, limits, options)?;
     let metadata = InputMetadata {
+        var_index: None,
         format: "dense_tsv_csv".to_string(),
         n_cells: parsed.barcodes.len(),
         n_genes: parsed.gene_ids.len(),
@@ -71,6 +72,8 @@ pub(crate) fn parse_dense_full(
             barcode_path: None,
             matrix_kind: MatrixKind::from_path(path),
             matrix_source: None,
+            gene_id_column: None,
+            gene_symbol_column: None,
         },
     };
     Ok((metadata, parsed.matrix))

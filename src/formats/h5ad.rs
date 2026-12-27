@@ -32,11 +32,24 @@ use crate::api::H5adSource;
 use crate::limits::ReadLimits;
 
 pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
-    read_all(path, strict, &H5adSource::X, ReadLimits::default()).map(metadata_with_stats)
+    read_all(
+        path,
+        strict,
+        &H5adSource::X,
+        &Default::default(),
+        ReadLimits::default(),
+    )
+    .map(metadata_with_stats)
 }
 
 pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
-    let (_, mx) = read_all(path, strict, &H5adSource::X, ReadLimits::default())?;
+    let (_, mx) = read_all(
+        path,
+        strict,
+        &H5adSource::X,
+        &Default::default(),
+        ReadLimits::default(),
+    )?;
     Ok(mx)
 }
 
@@ -45,6 +58,7 @@ pub(crate) fn read_all(
     path: &Path,
     _strict: bool,
     _source: &H5adSource,
+    _columns: &crate::GeneColumns,
     _limits: ReadLimits,
 ) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
     Err(ScioError::new(
@@ -208,6 +222,7 @@ mod imp {
         path: &Path,
         strict: bool,
         which: &H5adSource,
+        columns: &crate::GeneColumns,
         limits: ReadLimits,
     ) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
         let file = open(path)?;
@@ -217,6 +232,7 @@ mod imp {
         let (n_cells, n_genes) = input.shape(path, limits)?;
 
         let mut barcodes = read_index(&file, "obs", BARCODE_FALLBACKS, path, limits)?
+            .1
             .into_iter()
             .enumerate()
             .map(|(i, b)| normalize_barcode(&b, i))
@@ -230,29 +246,71 @@ mod imp {
             synth_barcode,
         )?;
 
-        let mut gene_ids = read_index(&file, var_path, GENE_ID_FALLBACKS, path, limits)?
-            .iter()
-            .enumerate()
-            .map(|(i, g)| normalize_gene_id(g, None, i))
-            .collect::<Vec<_>>();
-        report.relabeled_genes =
-            fix_length(&mut gene_ids, n_genes, strict, "gene", path, synth_gene)?;
-
-        let gene_symbols = match read_gene_symbols(&file, var_path, strict, path, limits)? {
-            Some(symbols) => {
-                let mut symbols = symbols
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| normalize_gene_symbol("", Some(s), i))
-                    .collect::<Vec<_>>();
-                report.relabeled_gene_symbols =
-                    fix_length(&mut symbols, n_genes, strict, "gene symbol", path, |i| {
-                        gene_ids[i].clone()
-                    })?;
-                symbols
+        let (index_name, mut index) = read_index(&file, var_path, GENE_ID_FALLBACKS, path, limits)?;
+        let var = file.group(var_path).map_err(|e| hdf5_err(e, path))?;
+        let resolve = |provided: &Option<String>, candidates: &[&str]| -> ScioResult<String> {
+            if let Some(name) = provided {
+                if name.is_empty() || name.contains('/') || !var.link_exists(name) {
+                    return Err(parse_err(
+                        format!("missing or invalid column /{var_path}/{name}"),
+                        path,
+                    ));
+                }
+                return Ok(name.clone());
             }
-            None => gene_ids.clone(),
+            Ok(candidates
+                .iter()
+                .find(|name| var.link_exists(name))
+                .copied()
+                .unwrap_or(&index_name)
+                .to_owned())
         };
+        let id_column = resolve(&columns.id, &["gene_ids", "gene_id", "feature_id"])?;
+        let symbol_column = resolve(&columns.symbol, GENE_SYMBOL_COLUMNS)?;
+        let index_mismatch =
+            fix_length(&mut index, n_genes, strict, "var index", path, synth_gene)?;
+        let get = |name: &str| {
+            if name == index_name {
+                Ok(index.clone())
+            } else {
+                read_string_column(&var, name, path, limits)
+            }
+        };
+        let mut gene_ids = get(&id_column)?;
+        report.relabeled_genes =
+            fix_length(&mut gene_ids, n_genes, strict, "gene", path, synth_gene)?
+                .or(index_mismatch);
+        for (i, id) in gene_ids.iter_mut().enumerate() {
+            *id = normalize_gene_id(id, None, i);
+        }
+        let mut gene_symbols = match get(&symbol_column) {
+            Ok(labels) => labels,
+            Err(e) if !strict && columns.symbol.is_none() && e.code != ErrorCode::ResourceLimit => {
+                warn!(path=%path.display(),"ignoring var column: {e}");
+                report.relabeled_gene_symbols = Some(crate::CountMismatch {
+                    expected: n_genes,
+                    found: 0,
+                });
+                gene_ids.clone()
+            }
+            Err(e) => return Err(e),
+        };
+        report.relabeled_gene_symbols = fix_length(
+            &mut gene_symbols,
+            n_genes,
+            strict,
+            "gene symbol",
+            path,
+            |i| gene_ids[i].clone(),
+        )?
+        .or(report.relabeled_gene_symbols);
+        for (i, label) in gene_symbols.iter_mut().enumerate() {
+            *label = if label.trim().is_empty() {
+                gene_ids[i].clone()
+            } else {
+                normalize_gene_symbol("", Some(label), i)
+            };
+        }
         let feature_types = checked_feature_types(
             read_feature_types(&file, var_path, path, limits),
             n_genes,
@@ -287,6 +345,7 @@ mod imp {
             format: "h5ad".to_string(),
             n_cells: matrix.n_cells(),
             n_genes: matrix.n_genes(),
+            var_index: Some(index),
             gene_ids,
             gene_symbols,
             barcodes,
@@ -305,6 +364,8 @@ mod imp {
                 barcode_path: None,
                 matrix_kind: MatrixKind::from_path(path),
                 matrix_source: Some(matrix_path),
+                gene_id_column: Some(id_column),
+                gene_symbol_column: Some(symbol_column),
             },
         };
         Ok((metadata, matrix))
@@ -403,7 +464,7 @@ mod imp {
         fallbacks: &[&str],
         source: &Path,
         limits: ReadLimits,
-    ) -> ScioResult<Vec<String>> {
+    ) -> ScioResult<(String, Vec<String>)> {
         let group = file.group(group_name).map_err(|_| {
             ScioError::new(
                 ErrorCode::UnsupportedFormat,
@@ -424,7 +485,10 @@ mod imp {
         }
         for cand in &candidates {
             if group.link_exists(cand) {
-                return read_string_column(&group, cand, source, limits);
+                return Ok((
+                    cand.clone(),
+                    read_string_column(&group, cand, source, limits)?,
+                ));
             }
         }
         Err(parse_err(
@@ -447,33 +511,6 @@ mod imp {
             .find(|col| var.link_exists(col))
             .map(|col| read_string_column(&var, col, source, limits))
             .transpose()
-    }
-
-    /// Reads the first usable symbol column. Unreadable optional columns in
-    /// lenient mode can fall back to another symbol column or the gene IDs.
-    fn read_gene_symbols(
-        file: &File,
-        var_path: &str,
-        strict: bool,
-        source: &Path,
-        limits: ReadLimits,
-    ) -> ScioResult<Option<Vec<String>>> {
-        let Ok(var) = file.group(var_path) else {
-            return Ok(None);
-        };
-        for col in GENE_SYMBOL_COLUMNS {
-            if !var.link_exists(col) {
-                continue;
-            }
-            match read_string_column(&var, col, source, limits) {
-                Ok(values) => return Ok(Some(values)),
-                Err(err) if strict || err.code == ErrorCode::ResourceLimit => return Err(err),
-                Err(err) => {
-                    warn!(path = %source.display(), column = col, "ignoring var column: {err}");
-                }
-            }
-        }
-        Ok(None)
     }
 
     // ---------------------------------------------------------------- matrix

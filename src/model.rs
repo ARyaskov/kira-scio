@@ -633,6 +633,8 @@ pub struct Provenance {
     pub matrix_kind: MatrixKind,
     /// Matrix read from an AnnData file: `X`, `raw/X` or `layers/<name>`.
     pub matrix_source: Option<String>,
+    pub gene_id_column: Option<String>,
+    pub gene_symbol_column: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -640,6 +642,7 @@ pub struct InputMetadata {
     pub format: String,
     pub n_cells: usize,
     pub n_genes: usize,
+    pub var_index: Option<Vec<String>>,
     pub gene_ids: Vec<String>,
     pub gene_symbols: Vec<String>,
     pub barcodes: Vec<String>,

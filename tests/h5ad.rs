@@ -696,3 +696,33 @@ fn dense_h5ad_preserves_empty_axes() {
         assert!(data.metadata.report.is_clean());
     }
 }
+
+#[test]
+fn scanpy_index_is_distinct_from_gene_ids() {
+    use hdf5::types::FixedAscii;
+    let dir = common::temp_dir("scanpy_names");
+    let path = dir.join("scanpy.h5ad");
+    std::fs::copy(fixture("csr"), &path).unwrap();
+    {
+        let f = hdf5::File::open_rw(&path).unwrap();
+        f.unlink("var/gene_symbols").unwrap();
+        let ids = ["001", "002", "003"].map(|s| FixedAscii::<8>::from_ascii(s).unwrap());
+        f.new_dataset_builder()
+            .with_data(&ids)
+            .create("var/gene_ids")
+            .unwrap();
+    }
+    let r = Reader::new(&path);
+    let md = r.read_metadata().unwrap();
+    assert_eq!(md.gene_ids, ["001", "002", "003"]);
+    assert_eq!(md.gene_symbols, ["ENSG1", "ENSG2", "ENSG3"]);
+    assert_eq!(md.var_index.unwrap(), md.gene_symbols);
+    assert_eq!(md.provenance.gene_id_column.as_deref(), Some("gene_ids"));
+    let overrides = kira_scio::GeneColumns {
+        id: Some("_index".into()),
+        symbol: Some("gene_ids".into()),
+    };
+    let md = r.with_gene_columns(overrides).read_metadata().unwrap();
+    assert_eq!(md.gene_symbols, ["001", "002", "003"]);
+    assert_eq!(md.gene_ids, ["ENSG1", "ENSG2", "ENSG3"]);
+}

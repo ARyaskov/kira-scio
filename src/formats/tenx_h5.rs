@@ -255,6 +255,7 @@ mod imp {
         log_report(path, &report);
 
         let metadata = InputMetadata {
+            var_index: None,
             format: "tenx_h5".to_string(),
             n_cells,
             n_genes,
@@ -278,6 +279,8 @@ mod imp {
                 barcode_path: None,
                 matrix_kind: MatrixKind::from_path(path),
                 matrix_source: None,
+                gene_id_column: None,
+                gene_symbol_column: None,
             },
         };
         Ok((metadata, matrix))

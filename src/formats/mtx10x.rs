@@ -134,6 +134,7 @@ pub(crate) fn read_mtx(
     log_report(&ds.matrix, &report);
 
     let metadata = InputMetadata {
+        var_index: None,
         format: "mtx10x".to_string(),
         n_cells: matrix.n_cells(),
         n_genes: matrix.n_genes(),
@@ -159,6 +160,8 @@ pub(crate) fn read_mtx(
             matrix_kind: MatrixKind::from_path(&ds.matrix),
             source_path: ds.matrix.clone(),
             matrix_source: None,
+            gene_id_column: None,
+            gene_symbol_column: None,
         },
     };
 

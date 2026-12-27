@@ -82,12 +82,21 @@ impl Default for ReaderOptions {
     }
 }
 
+/// Optional AnnData var column overrides. Use the actual index column name
+/// to force index semantics when an annotation column is also present.
+#[derive(Debug, Default, Clone)]
+pub struct GeneColumns {
+    pub id: Option<String>,
+    pub symbol: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct Reader {
     input: PathBuf,
     options: ReaderOptions,
     shared_labels: bool,
     dense_options: crate::DenseOptions,
+    gene_columns: GeneColumns,
     limits: ReadLimits,
     /// Metadata from one stable version of the selected source files.
     metadata: Mutex<Option<(SourceVersion, InputMetadata)>>,
@@ -100,6 +109,7 @@ impl Clone for Reader {
             options: self.options.clone(),
             shared_labels: self.shared_labels,
             dense_options: self.dense_options,
+            gene_columns: self.gene_columns.clone(),
             limits: self.limits,
             metadata: Mutex::new(None),
         }
@@ -123,6 +133,7 @@ impl Reader {
             options,
             shared_labels: false,
             dense_options: Default::default(),
+            gene_columns: GeneColumns::default(),
             limits: ReadLimits::default(),
             metadata: Mutex::new(None),
         }
@@ -136,6 +147,18 @@ impl Reader {
 
     pub fn with_dense_options(mut self, options: crate::DenseOptions) -> Self {
         self.dense_options = options;
+        self.metadata = Mutex::new(None);
+        self
+    }
+
+    pub fn with_gene_columns(mut self, columns: GeneColumns) -> Self {
+        self.gene_columns = columns;
+        self.metadata = Mutex::new(None);
+        self
+    }
+
+    pub fn with_h5ad_source(mut self, source: H5adSource) -> Self {
+        self.options.h5ad_source = source;
         self.metadata = Mutex::new(None);
         self
     }
@@ -275,6 +298,7 @@ impl Reader {
                 path,
                 strict,
                 &self.options.h5ad_source,
+                &self.gene_columns,
                 self.limits,
             )?,
             InputSource::TenxH5(path) => {
@@ -373,6 +397,7 @@ impl Reader {
                 .map(|(s, _)| s.clone())
                 .collect()
         };
+        metadata.var_index = metadata.var_index.as_ref().map(filter);
         metadata.gene_ids = filter(&metadata.gene_ids);
         metadata.gene_symbols = filter(&metadata.gene_symbols);
         metadata.feature_types = Some(filter(types));
