@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::detect::{DetectedFormat, detect_with_limits};
 use crate::error::{ErrorCode, ScioError, ScioResult};
@@ -110,7 +110,7 @@ pub struct Reader {
     require_types: bool,
     limits: ReadLimits,
     /// Metadata from one stable version of the selected source files.
-    metadata: Mutex<Option<(SourceVersion, InputMetadata)>>,
+    metadata: Mutex<Option<(SourceVersion, Arc<InputMetadata>)>>,
 }
 
 impl Clone for Reader {
@@ -266,6 +266,11 @@ impl Reader {
     /// Reads metadata and QC, reusing a text input's cached result while the
     /// selected matrix and label files retain the same filesystem metadata.
     pub fn read_metadata(&self) -> ScioResult<InputMetadata> {
+        Ok(Arc::unwrap_or_clone(self.read_metadata_shared()?))
+    }
+
+    /// Reuse labels and QC without copying their vectors on cache hits.
+    pub fn read_metadata_shared(&self) -> ScioResult<Arc<InputMetadata>> {
         let source = self.resolve_source()?;
         let version = source.metadata_version();
         if let Some(version) = &version
@@ -275,7 +280,11 @@ impl Reader {
         {
             return Ok(metadata.clone());
         }
-        Ok(self.load_with_metadata(&source, version)?.metadata)
+        let (mut metadata, matrix) = self.load::<f32>(&source)?;
+        (metadata.stats, metadata.marginals) = Marginals::summarize(&matrix, &self.qc);
+        let metadata = Arc::new(metadata);
+        self.remember_metadata(&source, version, Arc::clone(&metadata));
+        Ok(metadata)
     }
 
     /// Reads and validates the filtered matrix without calculating statistics
@@ -322,7 +331,9 @@ impl Reader {
     ) -> ScioResult<CanonicalData> {
         let (mut metadata, matrix) = self.load(source)?;
         (metadata.stats, metadata.marginals) = Marginals::summarize(&matrix, &self.qc);
-        self.remember_metadata(source, version, &metadata);
+        if version.is_some() {
+            self.remember_metadata(source, version, Arc::new(metadata.clone()));
+        }
         Ok(CanonicalData { metadata, matrix })
     }
 
@@ -330,7 +341,7 @@ impl Reader {
         &self,
         source: &InputSource,
         version: Option<SourceVersion>,
-        metadata: &InputMetadata,
+        metadata: Arc<InputMetadata>,
     ) {
         // Never cache a parse if a selected file changed during the read.
         // Every lookup resolves the source again, including directory inputs.
@@ -338,7 +349,7 @@ impl Reader {
             && source.metadata_version().as_ref() == Some(&version)
             && let Ok(mut cache) = self.metadata.lock()
         {
-            *cache = Some((version, metadata.clone()));
+            *cache = Some((version, metadata));
         }
     }
 
@@ -675,7 +686,7 @@ mod tests {
         assert_eq!(reader.read_metadata().unwrap().stats.total_counts, 12.0);
         let calls_before = qc_calls::counts();
 
-        reader.remember_metadata(&old_source, old_version, &old_metadata);
+        reader.remember_metadata(&old_source, old_version, std::sync::Arc::new(old_metadata));
         assert_eq!(reader.read_metadata().unwrap().stats.total_counts, 12.0);
         assert_eq!(qc_calls::counts(), calls_before);
     }

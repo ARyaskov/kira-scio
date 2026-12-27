@@ -129,3 +129,20 @@ fn sniffed_format_is_reevaluated_after_replacing_the_input() {
     assert_eq!(metadata.format, "bd_rhapsody_wta");
     assert_eq!(metadata.stats.total_counts, 5.0);
 }
+
+#[test]
+fn shared_metadata_snapshots_survive_replacement() {
+    let dir = temp_dir("shared_cache");
+    let path = dir.file("matrix.tsv", "gene\tC1\nG1\t1\n");
+    let reader = Reader::new(&path);
+    let first = reader.read_metadata_shared().unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &first,
+        &reader.read_metadata_shared().unwrap()
+    ));
+    write(&path, "gene\tC2\nG2\t12\n");
+    let second = reader.read_metadata_shared().unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first, &second));
+    assert_eq!(first.gene_ids, ["G1"]);
+    assert_eq!(second.gene_ids, ["G2"]);
+}
