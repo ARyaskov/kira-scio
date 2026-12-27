@@ -164,20 +164,23 @@ fn parse_dense(
     let mut gene_ids = Vec::<String>::new();
     let mut gene_symbols = Vec::<String>::new();
     let mut barcodes = Vec::<String>::new();
+    let mut report = IngestReport::default();
     let labels = header_record.fields().skip(usize::from(header.skip_corner));
     if cell_major {
         for (index, label) in labels.enumerate() {
+            report.synthesized_gene_ids += usize::from(label.trim().is_empty());
             gene_ids.push(normalize_gene_id(label, None, index));
             gene_symbols.push(normalize_gene_symbol(label, None, index));
         }
     } else {
         for (index, label) in labels.enumerate() {
+            report.synthesized_barcodes += usize::from(label.trim().is_empty());
             barcodes.push(normalize_barcode(label, index));
         }
     }
     // (cell, gene, value) triplets, sorted into CSC at the end.
     let mut triplets: Vec<(u32, u32, f32)> = Vec::new();
-    let mut report = IngestReport::default();
+
     let width = header.width;
 
     while let Some(row) = records.next()? {
@@ -192,8 +195,10 @@ fn parse_dense(
         let mut tokens = row.fields().map(str::trim);
         let row_label = tokens.next().unwrap_or_default();
         if cell_major {
+            report.synthesized_barcodes += usize::from(row_label.trim().is_empty());
             barcodes.push(normalize_barcode(row_label, row_index));
         } else {
+            report.synthesized_gene_ids += usize::from(row_label.trim().is_empty());
             gene_ids.push(normalize_gene_id(row_label, None, row_index));
             gene_symbols.push(normalize_gene_symbol(row_label, None, row_index));
         }

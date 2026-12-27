@@ -220,7 +220,10 @@ mod imp {
             .1
             .into_iter()
             .enumerate()
-            .map(|(i, b)| normalize_barcode(&b, i))
+            .map(|(i, b)| {
+                report.synthesized_barcodes += usize::from(b.trim().is_empty());
+                normalize_barcode(&b, i)
+            })
             .collect::<Vec<_>>();
         report.relabeled_barcodes = fix_length(
             &mut barcodes,
@@ -262,6 +265,7 @@ mod imp {
             }
         };
         let mut gene_ids = get(&id_column)?;
+        report.synthesized_gene_ids = gene_ids.iter().filter(|v| v.trim().is_empty()).count();
         report.relabeled_genes =
             fix_length(&mut gene_ids, n_genes, strict, "gene", path, synth_gene)?
                 .or(index_mismatch);
@@ -291,6 +295,7 @@ mod imp {
         .or(report.relabeled_gene_symbols);
         for (i, label) in gene_symbols.iter_mut().enumerate() {
             *label = if label.trim().is_empty() {
+                report.substituted_symbols += 1;
                 gene_ids[i].clone()
             } else {
                 normalize_gene_symbol("", Some(label), i)

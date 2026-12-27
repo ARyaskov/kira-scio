@@ -61,7 +61,7 @@ pub struct ReaderOptions {
     /// Only consulted for H5AD inputs.
     pub h5ad_source: H5adSource,
     /// Strip the `.N` version suffix from Ensembl stable ids in gene ids and
-    /// symbols (default `true`). Turn off to keep ids exactly as written.
+    /// symbols (default `false`). Turn off to keep ids exactly as written.
     pub strip_ensembl_versions: bool,
     /// Rename repeated gene ids and symbols with `-1`, `-2`, … suffixes
     /// (scanpy's `var_names_make_unique`; default `false`). The original
@@ -84,7 +84,7 @@ impl Default for ReaderOptions {
             strict: true,
             feature_types: FeatureTypeFilter::All,
             h5ad_source: H5adSource::X,
-            strip_ensembl_versions: true,
+            strip_ensembl_versions: false,
             make_gene_labels_unique: false,
         }
     }
@@ -344,6 +344,12 @@ impl Reader {
             )
             .with_path(self.input.clone()));
         }
+        if let Some(m) = metadata.report.relabeled_genes {
+            metadata.report.synthesized_gene_ids += m.expected.saturating_sub(m.found);
+        }
+        if let Some(m) = metadata.report.relabeled_barcodes {
+            metadata.report.synthesized_barcodes += m.expected.saturating_sub(m.found);
+        }
         self.apply_feature_filter(&mut metadata, &mut matrix)?;
         self.finalize_labels(&mut metadata);
         Ok((metadata, matrix))
@@ -352,24 +358,57 @@ impl Reader {
     /// Ensembl version stripping, duplicate-label detection (uniform across
     /// formats) and optional de-duplication of gene labels.
     fn finalize_labels(&self, metadata: &mut InputMetadata) {
-        if self.options.strip_ensembl_versions {
-            for label in metadata
-                .gene_ids
-                .iter_mut()
-                .chain(metadata.gene_symbols.iter_mut())
-            {
-                let stripped = strip_ensembl_version(label);
-                if stripped.len() != label.len() {
-                    *label = stripped.to_string();
+        let report = &mut metadata.report;
+        let transform = |labels: &mut [String], originals: &mut Vec<(usize, String)>| {
+            if !self.options.strip_ensembl_versions && !self.options.make_gene_labels_unique {
+                return (0, 0, 0);
+            }
+            let original = labels.to_vec();
+            let before = duplicates(labels).len();
+            let mut stripped = 0;
+            if self.options.strip_ensembl_versions {
+                for label in labels.iter_mut() {
+                    let len = strip_ensembl_version(label).len();
+                    if len != label.len() {
+                        label.truncate(len);
+                        stripped += 1;
+                    }
                 }
             }
-        }
-        metadata.report.duplicate_gene_ids = duplicates(&metadata.gene_ids);
-        metadata.report.duplicate_barcodes = duplicates(&metadata.barcodes);
-        if self.options.make_gene_labels_unique {
-            make_labels_unique(&mut metadata.gene_ids);
-            make_labels_unique(&mut metadata.gene_symbols);
-        }
+            let collisions = duplicates(labels).len().saturating_sub(before);
+            let renamed = if self.options.make_gene_labels_unique {
+                make_labels_unique(labels)
+            } else {
+                0
+            };
+            originals.extend(
+                original
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, v)| *v != labels[*i]),
+            );
+            (stripped, renamed, collisions)
+        };
+        let ids = &mut metadata.gene_ids;
+        report.duplicate_gene_ids = if self.options.strip_ensembl_versions {
+            duplicates(
+                &ids.iter()
+                    .map(|id| strip_ensembl_version(id).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            duplicates(ids)
+        };
+        let (stripped, renamed, collisions) = transform(ids, &mut report.original_gene_ids);
+        report.normalized_id_collisions = collisions;
+        report.renamed_gene_ids = renamed;
+        let (symbols, renamed, _) = transform(
+            &mut metadata.gene_symbols,
+            &mut report.original_gene_symbols,
+        );
+        report.stripped_ensembl_versions = stripped + symbols;
+        report.renamed_symbols = renamed;
+        report.duplicate_barcodes = duplicates(&metadata.barcodes);
         if !metadata.report.duplicate_gene_ids.is_empty() {
             tracing::warn!(
                 path = %self.input.display(),

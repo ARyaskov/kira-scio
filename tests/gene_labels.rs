@@ -22,9 +22,12 @@ const VERSIONED: &str =
     "ENSDARG00000000001.3\tzf\nENSRNOG00000000002.1\trat\nENST00000380152.8\tENST00000380152.8\n";
 
 #[test]
-fn ensembl_versions_are_stripped_for_every_species_by_default() {
+fn ensembl_versions_are_stripped_for_every_species_on_request() {
     let d = mtx("strip", VERSIONED, "C1\nC2\n");
-    let data = Reader::new(&d).read_all().unwrap();
+    let data = Reader::new(&d)
+        .with_ensembl_stripping(true)
+        .read_all()
+        .unwrap();
     assert_eq!(
         data.metadata.gene_ids,
         vec![
@@ -66,13 +69,22 @@ fn duplicates_are_reported_for_mtx_inputs_too() {
         "ENSG00000000001.1\tA\nENSG00000000001.2\tA\nENSG00000000003\tC\n",
         "C1\nC1\n",
     );
-    let data = Reader::new(&d).read_all().unwrap();
+    let data = Reader::new(&d)
+        .with_ensembl_stripping(true)
+        .read_all()
+        .unwrap();
     assert_eq!(
         data.metadata.report.duplicate_gene_ids,
         vec!["ENSG00000000001"]
     );
     assert_eq!(data.metadata.report.duplicate_barcodes, vec!["C1"]);
     assert_eq!(data.metadata.gene_symbols, vec!["A", "A", "C"]);
+    assert_eq!(data.metadata.report.normalized_id_collisions, 1);
+    assert_eq!(
+        data.metadata.report.original_gene_ids[1].1,
+        "ENSG00000000001.2"
+    );
+    assert!(!data.metadata.report.labels_preserved());
     // Rows are kept; nothing is merged.
     assert_eq!(data.metadata.n_genes, 3);
 }
@@ -88,6 +100,7 @@ fn make_gene_labels_unique_renames_later_occurrences() {
         &d,
         ReaderOptions {
             strict: true,
+            strip_ensembl_versions: true,
             make_gene_labels_unique: true,
             ..Default::default()
         },
@@ -125,4 +138,24 @@ fn dense_duplicates_are_detected_the_same_way() {
     assert_eq!(data.metadata.report.duplicate_barcodes, vec!["C1"]);
     assert_eq!(data.metadata.gene_ids, vec!["MT-ND1", "MT-ND1-1"]);
     assert_eq!(data.metadata.barcodes, vec!["C1", "C2", "C1"]);
+}
+
+#[test]
+fn synthetic_axes_and_blank_labels_are_reported() {
+    let d = temp_dir("generated");
+    let p = d.file(
+        "matrix.mtx",
+        "%%MatrixMarket matrix coordinate integer general\n1 2 1\n1 1 2\n",
+    );
+    let r = Reader::new(&p).read_metadata().unwrap().report;
+    assert_eq!((r.synthesized_gene_ids, r.synthesized_barcodes), (1, 2));
+    assert!(!r.is_lossless());
+    assert!(r.values_preserved());
+    d.file("features.tsv", "ENSG00000000001.7\tA\n");
+    d.file("barcodes.tsv", "\nC2\n");
+    let md = Reader::new(&p).read_metadata().unwrap();
+    assert_eq!(md.gene_ids, ["ENSG00000000001.7"]);
+    assert_eq!(md.barcodes, ["cell_00000001", "C2"]);
+    assert_eq!(md.report.synthesized_barcodes, 1);
+    assert!(!md.report.is_lossless());
 }

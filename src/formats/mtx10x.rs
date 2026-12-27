@@ -62,6 +62,7 @@ pub(crate) fn read_mtx(
     let (mut gene_ids, mut gene_symbols, feature_types) = if let Some(path) = features_path {
         parse_features(path, strict, &mut report, limits)?
     } else {
+        report.synthesized_gene_ids = parsed.n_genes;
         let synth: Vec<String> = (0..parsed.n_genes)
             .map(|i| normalize_gene_id("", None, i))
             .collect();
@@ -70,6 +71,7 @@ pub(crate) fn read_mtx(
     let mut barcodes = if let Some(path) = ds.barcodes.as_ref() {
         parse_barcodes(path, &mut report, limits)?
     } else {
+        report.synthesized_barcodes = parsed.n_cells;
         (0..parsed.n_cells).map(normalize_barcode_idx).collect()
     };
 
@@ -590,9 +592,6 @@ fn parse_features(
             line
         };
         let t = line.trim_end_matches(['\r', '\n']);
-        if t.trim().is_empty() {
-            continue;
-        }
         check_limit(
             ids.len() + 1,
             limits.max_axis_len,
@@ -607,6 +606,8 @@ fn parse_features(
             single_column_row.get_or_insert(line_no);
         }
         saw_type_column |= ty.is_some();
+        report.synthesized_gene_ids += usize::from(id.is_empty());
+        report.substituted_symbols += usize::from(sym == Some(""));
         ids.push(normalize_gene_id(id, sym, ids.len()));
         symbols.push(normalize_gene_symbol(id, sym, symbols.len()));
         types.push(ty.unwrap_or_default().to_string());
@@ -658,9 +659,7 @@ fn parse_barcodes(
         } else {
             line
         };
-        if line.trim().is_empty() {
-            continue;
-        }
+        report.synthesized_barcodes += usize::from(line.trim().is_empty());
         check_limit(
             out.len() + 1,
             limits.max_axis_len,

@@ -88,7 +88,7 @@ let reader = Reader::with_options("/path/to/input", ReaderOptions {
     feature_types: FeatureTypeFilter::GeneExpression,
     // For h5ad: read raw counts from `raw/X` instead of a normalized `X`.
     h5ad_source: H5adSource::RawX,
-    // Keep Ensembl ids exactly as written (default strips `.N` versions).
+    // Keep Ensembl ids exactly as written (the default).
     strip_ensembl_versions: false,
     // scanpy-style `-1`, `-2` suffixes for repeated gene labels.
     make_gene_labels_unique: true,
@@ -97,7 +97,7 @@ let reader = Reader::with_options("/path/to/input", ReaderOptions {
 
 - `feature_types` accepts `All` (default), `GeneExpression`, or `Only([...])`. Applies when the source declares feature types (10x v3 `features.tsv`, 10x `.h5`, anndata `var/feature_types`); the excluded count is recorded in `report.excluded_features`. If no usable column is available, `report.feature_type_filter_skipped` is set for a requested filter. `report.invalid_feature_types` explains why a declared column was discarded in lenient mode. An absent column has no error detail.
 - `h5ad_source`: `X` (default), `RawX` (labels from `raw/var`), or `Layer(name)`. A missing source is a `MissingFile` error.
-- `strip_ensembl_versions` (default `true`): strips the `.N` suffix from Ensembl stable ids of any species and feature type (`ENSG`, `ENSMUSG`, `ENSDARG`, `ENST`, …).
+- `strip_ensembl_versions` (default `false`): strips the `.N` suffix from Ensembl stable ids of any species and feature type (`ENSG`, `ENSMUSG`, `ENSDARG`, `ENST`, …).
 - `make_gene_labels_unique` (default `false`): renames repeated gene ids and symbols `X`, `X-1`, `X-2`, … The original duplicates stay listed in `report.duplicate_gene_ids`; duplicates are detected the same way for every format.
 
 ## Provenance

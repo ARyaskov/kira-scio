@@ -162,7 +162,10 @@ mod imp {
         let mut barcodes: Vec<String> = strings("barcodes")?
             .into_iter()
             .enumerate()
-            .map(|(i, b)| normalize_barcode(&b, i))
+            .map(|(i, b)| {
+                report.synthesized_barcodes += usize::from(b.trim().is_empty());
+                normalize_barcode(&b, i)
+            })
             .collect();
 
         let (raw_ids, raw_names, feature_types) = if group.link_exists("features") {
@@ -202,6 +205,8 @@ mod imp {
                 path,
             ));
         }
+        report.synthesized_gene_ids = raw_ids.iter().filter(|v| v.trim().is_empty()).count();
+        report.substituted_symbols = raw_names.iter().filter(|v| v.trim().is_empty()).count();
         let mut gene_ids: Vec<String> = raw_ids
             .iter()
             .zip(&raw_names)

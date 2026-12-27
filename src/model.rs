@@ -502,6 +502,19 @@ pub struct CountMismatch {
 /// for provenance.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IngestReport {
+    pub synthesized_gene_ids: usize,
+    pub synthesized_barcodes: usize,
+    pub substituted_symbols: usize,
+    pub stripped_ensembl_versions: usize,
+    pub renamed_gene_ids: usize,
+    pub renamed_symbols: usize,
+    pub normalized_id_collisions: usize,
+    /// Original values for changed labels, indexed on the returned feature axis.
+    pub original_gene_ids: Vec<(usize, String)>,
+    pub original_gene_symbols: Vec<(usize, String)>,
+    pub precision_loss_count: usize,
+    pub underflow_count: usize,
+
     /// Entries whose coordinate lies outside the declared shape.
     pub dropped_out_of_range: usize,
     /// Entries whose value is NaN or infinite.
@@ -547,18 +560,36 @@ pub struct IngestReport {
 }
 
 impl IngestReport {
-    /// True when nothing was dropped or synthesized; label duplicates,
-    /// merged coordinates, explicit zeros and a BOM do not count as loss.
-    pub fn is_lossless(&self) -> bool {
+    pub fn values_preserved(&self) -> bool {
         self.dropped_out_of_range == 0
             && self.dropped_non_finite == 0
             && self.dropped_non_finite_sums == 0
             && self.missing_values == 0
-            && self.relabeled_genes.is_none()
+            && self.precision_loss_count == 0
+            && self.underflow_count == 0
+    }
+    pub fn labels_preserved(&self) -> bool {
+        self.relabeled_genes.is_none()
             && self.relabeled_gene_symbols.is_none()
             && self.relabeled_barcodes.is_none()
-            && self.entry_count_mismatch.is_none()
             && self.invalid_feature_types.is_none()
+            && self.synthesized_gene_ids == 0
+            && self.synthesized_barcodes == 0
+            && self.substituted_symbols == 0
+            && self.stripped_ensembl_versions == 0
+            && self.renamed_gene_ids == 0
+            && self.renamed_symbols == 0
+    }
+    pub fn is_complete(&self) -> bool {
+        self.entry_count_mismatch.is_none()
+            && self.dropped_out_of_range == 0
+            && self.dropped_non_finite == 0
+            && self.dropped_non_finite_sums == 0
+            && self.missing_values == 0
+    }
+    /// Requested feature selection and exact duplicate reductions are intentional.
+    pub fn is_lossless(&self) -> bool {
+        self.values_preserved() && self.labels_preserved() && self.is_complete()
     }
 
     /// True when the report has nothing to say at all.
