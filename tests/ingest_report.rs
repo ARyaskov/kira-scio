@@ -179,3 +179,25 @@ fn dense_clean_input_is_clean_and_report_survives_bd_shim() {
     assert!(md.report.is_lossless());
     assert!(md.report.bom_stripped);
 }
+
+#[test]
+fn mex_duplicate_accounting_precedes_zero_elision_even_for_gzip() {
+    use std::io::Write;
+    let text = "%%MatrixMarket matrix coordinate integer general\n2 2 5\n1 1 0\n2 1 0\n1 1 7\n2 1 0\n1 2 0\n";
+    for compressed in [false, true] {
+        let dir = temp_dir("zero-duplicates");
+        if compressed {
+            let out = std::fs::File::create(dir.join("matrix.mtx.gz")).unwrap();
+            let mut encoder = flate2::write::GzEncoder::new(out, Default::default());
+            encoder.write_all(text.as_bytes()).unwrap();
+            encoder.finish().unwrap();
+        } else {
+            write(&dir.join("matrix.mtx"), text);
+        }
+        let data = Reader::new(&dir).read_typed::<u64>().unwrap();
+        assert_eq!(data.metadata.report.explicit_zeros, 4);
+        assert_eq!(data.metadata.report.merged_duplicates, 2);
+        assert_eq!(data.matrix.col_ptr(), &[0, 1, 1]);
+        assert_eq!(data.matrix.values(), &[7]);
+    }
+}

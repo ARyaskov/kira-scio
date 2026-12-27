@@ -621,9 +621,9 @@ fn parse_matrix_market<T: crate::Scalar>(
 
         if val == T::default() {
             report.explicit_zeros += 1;
-        } else {
-            entries.push(col, row as u32, val);
         }
+        // Retain zeros until equal coordinates have been counted in the CSC pass.
+        entries.push(col, row as u32, val);
     }
 
     if let Some(expected) = nnz_hint

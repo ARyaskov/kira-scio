@@ -22,7 +22,9 @@ pub(crate) fn canonicalize_columns<T: Scalar>(
         let end = columns.col_ptr[cell + 1] as usize;
         columns.col_ptr[cell] = write as u64;
         let rows = &mut columns.row_idx[start..end];
-        if rows.is_sorted_by(|a, b| a < b) {
+        if rows.is_sorted_by(|a, b| a < b)
+            && (report.explicit_zeros == 0 || !columns.values[start..end].contains(&T::default()))
+        {
             if write != start {
                 columns.row_idx.copy_within(start..end, write);
                 columns.values.copy_within(start..end, write);
