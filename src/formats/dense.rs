@@ -12,12 +12,31 @@ use crate::model::{IngestReport, InputMetadata, MatrixKind, Provenance, ShapePro
 use crate::normalize::{normalize_barcode, normalize_gene_id, normalize_gene_symbol, strip_bom};
 use crate::text_input::TextInput;
 
+/// How to handle absent or empty measurement fields in dense tables.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MissingValuePolicy {
+    /// Reject missing measurements in both strict and lenient mode.
+    #[default]
+    Reject,
+    /// Treat missing measurements as zero and count them in the ingest report.
+    /// Use only for sources that document this convention.
+    TreatAsZero,
+}
+
+/// Parsing options specific to dense CSV and TSV inputs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DenseOptions {
+    pub missing_values: MissingValuePolicy,
+}
+
 pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
-    parse_dense_full(path, strict, ReadLimits::default()).map(metadata_with_stats)
+    parse_dense_full(path, strict, ReadLimits::default(), DenseOptions::default())
+        .map(metadata_with_stats)
 }
 
 pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
-    Ok(parse_dense(path, strict, ReadLimits::default())?.matrix)
+    Ok(parse_dense(path, strict, ReadLimits::default(), DenseOptions::default())?.matrix)
 }
 
 /// Single-pass entry point used by [`Reader::read_all`].
@@ -25,8 +44,9 @@ pub(crate) fn parse_dense_full(
     path: &Path,
     strict: bool,
     limits: ReadLimits,
+    options: DenseOptions,
 ) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
-    let parsed = parse_dense(path, strict, limits)?;
+    let parsed = parse_dense(path, strict, limits, options)?;
     let metadata = InputMetadata {
         format: "dense_tsv_csv".to_string(),
         n_cells: parsed.barcodes.len(),
@@ -58,42 +78,63 @@ pub(crate) fn parse_dense_full(
 
 /// Dimensions from the header and the number of data lines, without
 /// parsing values.
-pub(crate) fn read_shape(path: &Path, limits: ReadLimits) -> ScioResult<ShapeProbe> {
+pub(crate) fn read_shape(
+    path: &Path,
+    limits: ReadLimits,
+    options: DenseOptions,
+) -> ScioResult<ShapeProbe> {
     let mut input = TextInput::open(path, limits)?;
     let mut buffer = Vec::new();
-    let mut header_fields: Option<(bool, usize)> = None;
+    let mut header_fields: Option<DenseHeader> = None;
     let mut data_lines = 0usize;
     let mut line_no = 0;
     while let Some(line) = input.next_str(&mut buffer)? {
         line_no += 1;
         let line = if line_no == 1 { strip_bom(line) } else { line };
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.trim().is_empty() || trimmed.trim_start().starts_with('#') {
+        if is_ignored_line(trimmed) {
             continue;
         }
         match header_fields {
             None => {
                 let header = DenseHeader::parse(trimmed);
                 limits.check_shape(0, header.width, path)?;
-                header_fields = Some((header.cell_major, header.width));
+                check_header_width(&header, path)?;
+                header_fields = Some(header);
             }
-            Some((_, width)) => {
+            Some(ref header) => {
                 data_lines += 1;
-                limits.check_shape(data_lines, width, path)?;
-                limits.check_dense_entries(data_lines, width, path)?;
+                limits.check_shape(data_lines, header.width, path)?;
+                limits.check_dense_entries(data_lines, header.width, path)?;
+                check_row_width(
+                    trimmed.split(header.delimiter).count(),
+                    header.width,
+                    path,
+                    line_no,
+                    options,
+                )?;
+                if options.missing_values == MissingValuePolicy::Reject
+                    && let Some(offset) = trimmed
+                        .split(header.delimiter)
+                        .skip(1)
+                        .position(|field| field.trim().is_empty())
+                {
+                    return Err(missing_value_error(path, line_no, offset + 2));
+                }
             }
         }
     }
-    let Some((cell_major, n)) = header_fields else {
+    let Some(header) = header_fields else {
         return Err(
             ScioError::new(ErrorCode::ParseError, "dense input has no header")
                 .with_path(path.to_path_buf()),
         );
     };
-    let (n_cells, n_genes) = if cell_major {
-        (data_lines, n)
+    check_nonempty(data_lines, path)?;
+    let (n_cells, n_genes) = if header.cell_major {
+        (data_lines, header.width)
     } else {
-        (n, data_lines)
+        (header.width, data_lines)
     };
     Ok(ShapeProbe {
         n_cells,
@@ -112,7 +153,12 @@ struct ParsedDense {
     cell_major: bool,
 }
 
-fn parse_dense(path: &Path, strict: bool, limits: ReadLimits) -> ScioResult<ParsedDense> {
+fn parse_dense(
+    path: &Path,
+    strict: bool,
+    limits: ReadLimits,
+    options: DenseOptions,
+) -> ScioResult<ParsedDense> {
     let mut gene_ids = Vec::<String>::new();
     let mut gene_symbols = Vec::<String>::new();
     let mut barcodes = Vec::<String>::new();
@@ -138,7 +184,7 @@ fn parse_dense(path: &Path, strict: bool, limits: ReadLimits) -> ScioResult<Pars
             line
         };
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.trim().is_empty() || trimmed.trim_start().starts_with('#') {
+        if is_ignored_line(trimmed) {
             continue;
         }
 
@@ -147,14 +193,7 @@ fn parse_dense(path: &Path, strict: bool, limits: ReadLimits) -> ScioResult<Pars
             delim = header.delimiter;
             cell_major = header.cell_major;
             limits.check_shape(0, header.width, path)?;
-            if header.width == 0 {
-                let missing = if cell_major { "genes" } else { "barcodes" };
-                return Err(ScioError::new(
-                    ErrorCode::ParseError,
-                    format!("dense header has no {missing}"),
-                )
-                .with_path(path));
-            }
+            check_header_width(&header, path)?;
             let labels = trimmed
                 .split(delim)
                 .map(str::trim)
@@ -176,82 +215,41 @@ fn parse_dense(path: &Path, strict: bool, limits: ReadLimits) -> ScioResult<Pars
             continue;
         }
 
-        if cell_major {
-            limits.check_shape(barcodes.len() + 1, gene_ids.len(), path)?;
-            limits.check_dense_entries(barcodes.len() + 1, gene_ids.len(), path)?;
-            let expected = gene_ids.len() + 1;
-            let raw_parts = count_fields(trimmed, delim);
-            // Tolerate a missing trailing column (common BD writer quirk).
-            if raw_parts + 1 != expected && raw_parts != expected {
-                return Err(ScioError::new(
-                    ErrorCode::ParseError,
-                    format!(
-                        "line {}: expected {} columns, got {}",
-                        line_no, expected, raw_parts
-                    ),
-                )
-                .with_path(path.to_path_buf()));
-            }
-            let mut tokens = trimmed.split(delim);
-            let barcode_raw = tokens.next().unwrap_or("");
-            let barcode = normalize_barcode(barcode_raw.trim(), barcodes.len());
-            let col_idx = barcodes.len() as u32;
-            barcodes.push(barcode);
-
-            for g_idx in 0..gene_ids.len() {
-                let token = tokens.next().unwrap_or("");
-                let value = parse_value(token.trim(), path, line_no, g_idx + 2, strict)?;
-                match value {
-                    ValueOutcome::Zero => {}
-                    ValueOutcome::NonFinite => report.dropped_non_finite += 1,
-                    ValueOutcome::Finite(v) => triplets.push((col_idx, g_idx as u32, v)),
-                }
-            }
+        let (row_index, width) = if cell_major {
+            (barcodes.len(), gene_ids.len())
         } else {
-            limits.check_shape(barcodes.len(), gene_ids.len() + 1, path)?;
-            limits.check_dense_entries(barcodes.len(), gene_ids.len() + 1, path)?;
-            let expected = barcodes.len() + 1;
-            let raw_parts = count_fields(trimmed, delim);
-            if raw_parts + 1 == expected || raw_parts == expected {
-                // ok
-            } else {
-                return Err(ScioError::new(
-                    ErrorCode::ParseError,
-                    format!(
-                        "line {}: expected {} columns, got {}",
-                        line_no, expected, raw_parts
-                    ),
-                )
-                .with_path(path.to_path_buf()));
-            }
-
-            let mut tokens = trimmed.split(delim);
-            let gene_raw = tokens.next().unwrap_or("");
-            let gene_id = normalize_gene_id(gene_raw.trim(), None, gene_ids.len());
-            let gene_symbol = normalize_gene_symbol(gene_raw.trim(), None, gene_symbols.len());
-            let row_idx_value = gene_ids.len() as u32;
-            gene_ids.push(gene_id);
-            gene_symbols.push(gene_symbol);
-
-            for c_idx in 0..barcodes.len() {
-                let token = tokens.next().unwrap_or("");
-                let value = parse_value(token.trim(), path, line_no, c_idx + 2, strict)?;
-                match value {
-                    ValueOutcome::Zero => {}
-                    ValueOutcome::NonFinite => report.dropped_non_finite += 1,
-                    ValueOutcome::Finite(v) => triplets.push((c_idx as u32, row_idx_value, v)),
+            (gene_ids.len(), barcodes.len())
+        };
+        limits.check_shape(row_index + 1, width, path)?;
+        limits.check_dense_entries(row_index + 1, width, path)?;
+        let mut tokens = trimmed.split(delim).map(str::trim);
+        check_row_width(tokens.clone().count(), width, path, line_no, options)?;
+        let row_label = tokens.next().unwrap_or_default();
+        if cell_major {
+            barcodes.push(normalize_barcode(row_label, row_index));
+        } else {
+            gene_ids.push(normalize_gene_id(row_label, None, row_index));
+            gene_symbols.push(normalize_gene_symbol(row_label, None, row_index));
+        }
+        for column_index in 0..width {
+            let token = tokens.next().unwrap_or_default();
+            match parse_value(token, path, line_no, column_index + 2, strict, options)? {
+                ValueOutcome::Zero => {}
+                ValueOutcome::Missing => report.missing_values += 1,
+                ValueOutcome::NonFinite => report.dropped_non_finite += 1,
+                ValueOutcome::Finite(value) => {
+                    let (cell, gene) = if cell_major {
+                        (row_index, column_index)
+                    } else {
+                        (column_index, row_index)
+                    };
+                    triplets.push((cell as u32, gene as u32, value));
                 }
             }
         }
     }
 
-    if gene_ids.is_empty() || barcodes.is_empty() {
-        return Err(ScioError::new(
-            ErrorCode::ValidationError,
-            format!("empty dense matrix in {}", path.display()),
-        )
-        .with_path(path.to_path_buf()));
-    }
+    check_nonempty(gene_ids.len().min(barcodes.len()), path)?;
 
     // Coordinates are unique by construction (each gene/cell label maps to
     // its own index even when labels repeat), so no merging happens here.
@@ -277,6 +275,7 @@ fn parse_dense(path: &Path, strict: bool, limits: ReadLimits) -> ScioResult<Pars
 
 enum ValueOutcome {
     Zero,
+    Missing,
     NonFinite,
     Finite(f32),
 }
@@ -287,9 +286,13 @@ fn parse_value(
     line: usize,
     col: usize,
     strict: bool,
+    options: DenseOptions,
 ) -> ScioResult<ValueOutcome> {
     if token.is_empty() {
-        return Ok(ValueOutcome::Zero);
+        return match options.missing_values {
+            MissingValuePolicy::Reject => Err(missing_value_error(path, line, col)),
+            MissingValuePolicy::TreatAsZero => Ok(ValueOutcome::Missing),
+        };
     }
     let val: f32 = token.parse().map_err(|_| {
         ScioError::new(
@@ -354,12 +357,61 @@ impl DenseHeader {
     }
 }
 
-fn count_fields(line: &str, delim: char) -> usize {
-    if line.is_empty() {
-        0
-    } else {
-        line.split(delim).count()
+fn is_ignored_line(line: &str) -> bool {
+    (line.trim().is_empty() && !line.contains('\t')) || line.trim_start().starts_with('#')
+}
+
+fn check_header_width(header: &DenseHeader, path: &Path) -> ScioResult<()> {
+    if header.width == 0 {
+        let missing = if header.cell_major {
+            "genes"
+        } else {
+            "barcodes"
+        };
+        return Err(ScioError::new(
+            ErrorCode::ParseError,
+            format!("dense header has no {missing}"),
+        )
+        .with_path(path));
     }
+    Ok(())
+}
+
+fn check_nonempty(axis_length: usize, path: &Path) -> ScioResult<()> {
+    if axis_length == 0 {
+        return Err(
+            ScioError::new(ErrorCode::ValidationError, "empty dense matrix").with_path(path),
+        );
+    }
+    Ok(())
+}
+
+fn check_row_width(
+    actual: usize,
+    width: usize,
+    path: &Path,
+    line: usize,
+    options: DenseOptions,
+) -> ScioResult<()> {
+    let expected = width + 1;
+    if actual > expected
+        || (actual < expected && options.missing_values == MissingValuePolicy::Reject)
+    {
+        return Err(ScioError::new(
+            ErrorCode::ParseError,
+            format!("line {line}: expected {expected} columns, got {actual}"),
+        )
+        .with_path(path));
+    }
+    Ok(())
+}
+
+fn missing_value_error(path: &Path, line: usize, col: usize) -> ScioError {
+    ScioError::new(
+        ErrorCode::ParseError,
+        format!("line {line} col {col}: missing measurement"),
+    )
+    .with_path(path)
 }
 
 /// Header labels that mark a gene-major (genes-as-rows) table. The first

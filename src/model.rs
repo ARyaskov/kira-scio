@@ -508,6 +508,8 @@ pub struct IngestReport {
     pub dropped_non_finite: usize,
     /// Coordinates dropped after their duplicate sum could not fit in a finite f32.
     pub dropped_non_finite_sums: usize,
+    /// Missing dense measurements interpreted as zero by an explicit policy.
+    pub missing_values: usize,
     /// Explicitly stored zeros in a sparse input; never stored in the
     /// canonical matrix. Always 0 for dense inputs.
     pub explicit_zeros: usize,
@@ -551,6 +553,7 @@ impl IngestReport {
         self.dropped_out_of_range == 0
             && self.dropped_non_finite == 0
             && self.dropped_non_finite_sums == 0
+            && self.missing_values == 0
             && self.relabeled_genes.is_none()
             && self.relabeled_gene_symbols.is_none()
             && self.relabeled_barcodes.is_none()

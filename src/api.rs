@@ -87,6 +87,7 @@ pub struct Reader {
     input: PathBuf,
     options: ReaderOptions,
     shared_labels: bool,
+    dense_options: crate::DenseOptions,
     limits: ReadLimits,
     /// Metadata from one stable version of the selected source files.
     metadata: Mutex<Option<(SourceVersion, InputMetadata)>>,
@@ -98,6 +99,7 @@ impl Clone for Reader {
             input: self.input.clone(),
             options: self.options.clone(),
             shared_labels: self.shared_labels,
+            dense_options: self.dense_options,
             limits: self.limits,
             metadata: Mutex::new(None),
         }
@@ -120,6 +122,7 @@ impl Reader {
             input: input.as_ref().to_path_buf(),
             options,
             shared_labels: false,
+            dense_options: Default::default(),
             limits: ReadLimits::default(),
             metadata: Mutex::new(None),
         }
@@ -127,6 +130,12 @@ impl Reader {
 
     pub fn with_shared_labels(mut self, enabled: bool) -> Self {
         self.shared_labels = enabled;
+        self.metadata = Mutex::new(None);
+        self
+    }
+
+    pub fn with_dense_options(mut self, options: crate::DenseOptions) -> Self {
+        self.dense_options = options;
         self.metadata = Mutex::new(None);
         self
     }
@@ -150,11 +159,13 @@ impl Reader {
                 self.limits,
                 self.shared_labels,
             )?,
-            DetectedFormat::BdRhapsodyWta => {
-                crate::formats::bd_rhapsody::read_shape(&self.input, self.limits)?
-            }
+            DetectedFormat::BdRhapsodyWta => crate::formats::bd_rhapsody::read_shape(
+                &self.input,
+                self.limits,
+                self.dense_options,
+            )?,
             DetectedFormat::DenseTsvCsv => {
-                crate::formats::dense::read_shape(&self.input, self.limits)?
+                crate::formats::dense::read_shape(&self.input, self.limits, self.dense_options)?
             }
             DetectedFormat::H5ad => crate::formats::h5ad::read_shape(
                 &self.input,
@@ -248,12 +259,18 @@ impl Reader {
             InputSource::Mtx(dataset) => {
                 crate::formats::mtx10x::read_mtx(dataset, strict, self.limits)?
             }
-            InputSource::Bd(path) => {
-                crate::formats::bd_rhapsody::read_resolved(path, strict, self.limits)?
-            }
-            InputSource::Dense(path) => {
-                crate::formats::dense::parse_dense_full(path, strict, self.limits)?
-            }
+            InputSource::Bd(path) => crate::formats::bd_rhapsody::read_resolved(
+                path,
+                strict,
+                self.limits,
+                self.dense_options,
+            )?,
+            InputSource::Dense(path) => crate::formats::dense::parse_dense_full(
+                path,
+                strict,
+                self.limits,
+                self.dense_options,
+            )?,
             InputSource::H5ad(path) => crate::formats::h5ad::read_all(
                 path,
                 strict,

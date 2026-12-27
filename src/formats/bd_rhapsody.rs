@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::{ErrorCode, ScioError, ScioResult};
+use crate::formats::dense::DenseOptions;
 use crate::limits::ReadLimits;
 use crate::model::{InputMetadata, MatrixKind, ShapeProbe, SoaCscMatrix};
 
@@ -149,16 +150,21 @@ pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
     crate::formats::dense::read_matrix(&resolved, strict)
 }
 
-pub(crate) fn read_shape(path: &Path, limits: ReadLimits) -> ScioResult<ShapeProbe> {
-    crate::formats::dense::read_shape(&resolve_bd_input_path(path)?, limits)
+pub(crate) fn read_shape(
+    path: &Path,
+    limits: ReadLimits,
+    options: DenseOptions,
+) -> ScioResult<ShapeProbe> {
+    crate::formats::dense::read_shape(&resolve_bd_input_path(path)?, limits, options)
 }
 
 pub(crate) fn read_resolved(
     path: &Path,
     strict: bool,
     limits: ReadLimits,
+    options: DenseOptions,
 ) -> ScioResult<(InputMetadata, SoaCscMatrix)> {
-    let (mut md, mx) = crate::formats::dense::parse_dense_full(path, strict, limits)?;
+    let (mut md, mx) = crate::formats::dense::parse_dense_full(path, strict, limits, options)?;
     brand(&mut md, path);
     Ok((md, mx))
 }
