@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-use flate2::bufread::GzDecoder;
+use flate2::bufread::MultiGzDecoder;
 
 use crate::error::{ErrorCode, ScioError, ScioResult};
 use crate::limits::{ReadLimits, limit_error};
@@ -32,7 +32,10 @@ impl<'a> TextInput<'a> {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
         {
-            Box::new(GzDecoder::new(BufReader::with_capacity(64 * 1024, file)))
+            Box::new(MultiGzDecoder::new(BufReader::with_capacity(
+                64 * 1024,
+                file,
+            )))
         } else {
             Box::new(file)
         };
