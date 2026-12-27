@@ -90,3 +90,32 @@ fn marginals_follow_the_feature_filter() {
     assert_eq!(filtered.marginals.gene_n_cells, vec![1]);
     assert_eq!(filtered.marginals.gene_total_counts, vec![5.0]);
 }
+
+#[test]
+fn configurable_joint_qc_matches_sorted_reference_and_exact_counts() {
+    use kira_scio::QcOptions;
+    let d = temp_dir("ranks");
+    let mut source = String::from("gene,C1,C2\n");
+    for i in 1..=521 {
+        source.push_str(&format!("G{i},{i},0\n"));
+    }
+    let p = d.file("table.csv", &source);
+    let r = Reader::new(&p).with_qc(QcOptions::scanpy());
+    let md = r.read_typed::<u64>().unwrap().metadata;
+    let m = md.marginals;
+    assert_eq!(m.exact_cell_totals, Some(vec![521 * 522 / 2, 0]));
+    for n in [50, 100, 200, 500] {
+        let want = (522 - n..=521).sum::<usize>() as f32 / (521. * 522. / 2.);
+        assert_eq!(m.top_fraction(n).unwrap(), [want, 0.]);
+    }
+    let data = r.with_qc(QcOptions::sums_only()).read_all().unwrap();
+    assert!(data.metadata.marginals.cell_top_fraction.is_empty());
+    assert!(data.metadata.marginals.gene_n_cells.is_empty());
+    assert_eq!(
+        data.metadata.marginals.cell_total_counts,
+        m.cell_total_counts
+    );
+    let sets =
+        Marginals::fractions_in_gene_sets(&data.matrix, &[&[true; 521], &[false; 521]]).unwrap();
+    assert_eq!(sets, [vec![1., 0.], vec![0., 0.]]);
+}

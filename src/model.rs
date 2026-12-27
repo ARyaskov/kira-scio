@@ -320,166 +320,269 @@ pub struct MatrixStats {
 
 impl MatrixStats {
     pub fn from_matrix<T: Scalar>(matrix: &SoaCscMatrix<T>) -> Self {
+        let mut acc = Summary::new::<T>();
+        for &v in matrix.values() {
+            acc.observe(v);
+        }
+        acc.finish(matrix)
+    }
+}
+
+struct Summary {
+    sum: f64,
+    exact: Option<u128>,
+    min: f64,
+    max: f64,
+    integral: bool,
+}
+
+impl Summary {
+    fn new<T: Scalar>() -> Self {
         #[cfg(test)]
         qc_calls::STATS.with(|calls| calls.set(calls.get() + 1));
-        let nnz = matrix.values.len();
-        let mut exact_total = T::INTEGER.then_some(0u128);
-        let mut total = 0f64;
-        let mut min = f64::MAX;
-        let mut max = f64::MIN;
-        let mut is_integer = true;
-        for &v in &matrix.values {
-            if let (Some(sum), Some(value)) = (&mut exact_total, v.as_count()) {
-                *sum += u128::from(value);
-            }
-            let v = v.as_f64();
-            total += v.as_f64();
-            min = min.min(v);
-            max = max.max(v);
-            is_integer &= v.fract() == 0.0;
-        }
-        let denom = (matrix.n_cells as u64).saturating_mul(matrix.n_genes as u64);
-        let sparsity = if denom == 0 {
-            1.0
-        } else {
-            1.0 - (nnz as f64 / denom as f64)
-        };
         Self {
+            sum: 0.,
+            exact: T::INTEGER.then_some(0),
+            min: f64::MAX,
+            max: f64::MIN,
+            integral: true,
+        }
+    }
+    fn observe<T: Scalar>(&mut self, value: T) {
+        if let (Some(sum), Some(v)) = (&mut self.exact, value.as_count()) {
+            *sum += u128::from(v);
+        }
+        let x = value.as_f64();
+        self.sum += x;
+        self.min = self.min.min(x);
+        self.max = self.max.max(x);
+        self.integral &= T::INTEGER || x.fract() == 0.;
+    }
+    fn finish<T: Scalar>(self, matrix: &SoaCscMatrix<T>) -> MatrixStats {
+        let nnz = matrix.values.len();
+        let size = matrix.n_cells as u64 * matrix.n_genes as u64;
+        MatrixStats {
             nnz,
-            exact_total,
-            total_counts: exact_total.map_or(total, |sum| sum as f64),
-            min_count: if nnz > 0 { min } else { 0.0 },
-            max_count: if nnz > 0 { max } else { 0.0 },
-            sparsity,
-            is_integer,
-            has_negative: nnz > 0 && min < 0.0,
+            exact_total: self.exact,
+            total_counts: self.exact.map_or(self.sum, |s| s as f64),
+            min_count: if nnz == 0 { 0. } else { self.min },
+            max_count: if nnz == 0 { 0. } else { self.max },
+            sparsity: if size == 0 {
+                1.
+            } else {
+                1. - nnz as f64 / size as f64
+            },
+            is_integer: self.integral,
+            has_negative: self.min < 0.,
         }
     }
 }
 
-/// Number of highest-count features used for [`Marginals::cell_top_fraction`].
-pub const TOP_FEATURES: usize = 50;
+/// Additional top-N requests share one scratch column. An empty list skips ranking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QcOptions {
+    pub top_n: Vec<usize>,
+    pub detection: bool,
+}
+impl Default for QcOptions {
+    fn default() -> Self {
+        Self {
+            top_n: vec![TOP_FEATURES],
+            detection: true,
+        }
+    }
+}
+impl QcOptions {
+    pub fn sums_only() -> Self {
+        Self {
+            top_n: vec![],
+            detection: false,
+        }
+    }
+    pub fn scanpy() -> Self {
+        Self {
+            top_n: vec![50, 100, 200, 500],
+            detection: true,
+        }
+    }
+}
 
-/// Per-cell and per-gene marginals: the first-pass QC covariates every
-/// single-cell workflow derives before any biology-specific step (library
-/// size, detected features, concentration in top features; per-gene
-/// detection). Computed over stored entries of the canonical matrix.
+pub const TOP_FEATURES: usize = 50;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Marginals {
-    /// Sum of stored values per cell (library size / count depth).
     pub cell_total_counts: Vec<f64>,
-    /// Number of stored (non-zero) features per cell.
     pub cell_n_features: Vec<u32>,
-    /// Fraction of each cell's total held by its [`TOP_FEATURES`] largest
-    /// entries; 0 for an empty cell. Empty vector for signed data.
+    /// Empty for signed data or when top-50 was not requested.
     pub cell_top_fraction: Vec<f32>,
-    /// Sum of stored values per gene.
     pub gene_total_counts: Vec<f64>,
-    /// Number of cells in which each gene has a stored entry.
     pub gene_n_cells: Vec<u32>,
+    pub exact_cell_totals: Option<Vec<u128>>,
+    pub exact_gene_totals: Option<Vec<u128>>,
+    other_top: std::collections::BTreeMap<usize, Vec<f32>>,
 }
-
 impl Marginals {
     pub fn from_matrix<T: Scalar>(matrix: &SoaCscMatrix<T>) -> Self {
-        #[cfg(test)]
-        qc_calls::MARGINALS.with(|calls| calls.set(calls.get() + 1));
-        let n_cells = matrix.n_cells;
-        let mut cell_total_counts = Vec::with_capacity(n_cells);
-        let mut cell_n_features = Vec::with_capacity(n_cells);
-        let mut cell_top_fraction = Vec::with_capacity(n_cells);
-        let mut gene_total_counts = vec![0f64; matrix.n_genes];
-        let mut gene_n_cells = vec![0u32; matrix.n_genes];
-        let mut scratch: Vec<f64> = Vec::new();
-
-        for w in matrix.col_ptr.windows(2) {
-            let (start, end) = (w[0] as usize, w[1] as usize);
-            let rows = &matrix.row_idx[start..end];
-            let vals = &matrix.values[start..end];
-            let mut total = 0f64;
-            for (&r, &v) in rows.iter().zip(vals) {
-                total += v.as_f64();
-                gene_total_counts[r as usize] += v.as_f64();
-                gene_n_cells[r as usize] += 1;
-            }
-            cell_total_counts.push(total);
-            cell_n_features.push(vals.len() as u32);
-            cell_top_fraction.push(top_fraction(vals, total, &mut scratch));
-        }
-
-        if matrix.values.iter().any(|v| v.as_f64() < 0.0) {
-            cell_top_fraction.clear();
-        }
-        Self {
-            cell_total_counts,
-            cell_n_features,
-            cell_top_fraction,
-            gene_total_counts,
-            gene_n_cells,
+        Self::summarize(matrix, &QcOptions::default()).1
+    }
+    pub fn top_fraction(&self, n: usize) -> Option<&[f32]> {
+        if n == TOP_FEATURES {
+            (!self.cell_top_fraction.is_empty()).then_some(&self.cell_top_fraction)
+        } else {
+            self.other_top.get(&n).map(Vec::as_slice)
         }
     }
+    pub(crate) fn summarize<T: Scalar>(
+        matrix: &SoaCscMatrix<T>,
+        options: &QcOptions,
+    ) -> (MatrixStats, Self) {
+        #[cfg(test)]
+        qc_calls::MARGINALS.with(|calls| calls.set(calls.get() + 1));
+        let (cells, genes) = (matrix.n_cells, matrix.n_genes);
+        let mut summary = Summary::new::<T>();
+        let mut out = Self {
+            cell_total_counts: Vec::with_capacity(cells),
+            cell_n_features: Vec::with_capacity(if options.detection { cells } else { 0 }),
+            gene_total_counts: vec![0.; genes],
+            gene_n_cells: if options.detection {
+                vec![0; genes]
+            } else {
+                vec![]
+            },
+            exact_cell_totals: T::INTEGER.then(|| Vec::with_capacity(cells)),
+            exact_gene_totals: T::INTEGER.then(|| vec![0; genes]),
+            ..Self::default()
+        };
+        let mut ranks = options.top_n.clone();
+        ranks.sort_unstable();
+        ranks.dedup();
+        ranks.retain(|n| *n > 0);
+        for &n in &ranks {
+            if n == TOP_FEATURES {
+                out.cell_top_fraction.reserve(cells);
+            } else {
+                out.other_top.insert(n, Vec::with_capacity(cells));
+            }
+        }
+        let mut scratch = Vec::<T>::new();
+        for w in matrix.col_ptr.windows(2) {
+            let span = w[0] as usize..w[1] as usize;
+            let values = &matrix.values[span.clone()];
+            let mut total = 0.;
+            let mut exact = 0u128;
+            for (&row, &value) in matrix.row_idx[span].iter().zip(values) {
+                let gene = row as usize;
+                summary.observe(value);
+                if let (Some(totals), Some(x)) = (&mut out.exact_gene_totals, value.as_count()) {
+                    totals[gene] += u128::from(x);
+                    exact += u128::from(x);
+                } else {
+                    total += value.as_f64();
+                    out.gene_total_counts[gene] += value.as_f64();
+                }
+                if options.detection {
+                    out.gene_n_cells[gene] += 1;
+                }
+            }
+            if let Some(totals) = &mut out.exact_cell_totals {
+                totals.push(exact);
+                total = exact as f64;
+            }
+            out.cell_total_counts.push(total);
+            if options.detection {
+                out.cell_n_features.push(values.len() as u32);
+            }
+            if ranks.is_empty() || summary.min < 0.0 {
+                continue;
+            }
+            if values.len() > ranks[0] {
+                scratch.clear();
+                scratch.extend_from_slice(values);
+            }
+            let mut selected = 0;
+            let mut sum = 0.;
+            for &n in &ranks {
+                let fraction = if total == 0. {
+                    0.
+                } else if n >= values.len() {
+                    1.
+                } else {
+                    let remaining = values.len() - selected;
+                    let pivot = values.len() - n;
+                    scratch[..remaining]
+                        .select_nth_unstable_by(pivot, |a, b| a.as_f64().total_cmp(&b.as_f64()));
+                    sum += scratch[pivot..remaining]
+                        .iter()
+                        .map(|v| v.as_f64())
+                        .sum::<f64>();
+                    selected = n;
+                    (sum / total) as f32
+                };
+                if n == TOP_FEATURES {
+                    out.cell_top_fraction.push(fraction);
+                } else if let Some(column) = out.other_top.get_mut(&n) {
+                    column.push(fraction);
+                }
+            }
+        }
+        if let Some(totals) = &out.exact_gene_totals {
+            for (sum, &exact) in out.gene_total_counts.iter_mut().zip(totals) {
+                *sum = exact as f64;
+            }
+        }
+        if summary.min < 0.0 || !summary.sum.is_finite() {
+            out.cell_top_fraction.clear();
+            out.other_top.clear();
+        }
+        (summary.finish(matrix), out)
+    }
 
-    /// Fraction of each cell's total held by the genes flagged in `mask`
-    /// (for example mitochondrial or ribosomal genes selected by the caller
-    /// from the symbols). 0 for an empty cell. `mask.len()` must equal
-    /// `n_genes`.
     pub fn fraction_in_gene_set<T: Scalar>(
         matrix: &SoaCscMatrix<T>,
         mask: &[bool],
     ) -> ScioResult<Vec<f32>> {
-        if mask.len() != matrix.n_genes {
+        Ok(Self::fractions_in_gene_sets(matrix, &[mask])?.remove(0))
+    }
+    /// Compute all requested gene-set fractions in a single pass over stored entries.
+    pub fn fractions_in_gene_sets<T: Scalar>(
+        matrix: &SoaCscMatrix<T>,
+        masks: &[&[bool]],
+    ) -> ScioResult<Vec<Vec<f32>>> {
+        if masks.iter().any(|m| m.len() != matrix.n_genes) {
             return Err(ScioError::new(
                 ErrorCode::ValidationError,
-                format!(
-                    "gene mask has {} entries, expected {}",
-                    mask.len(),
-                    matrix.n_genes
-                ),
+                "gene mask length does not match feature axis",
             ));
         }
-        let mut out = Vec::with_capacity(matrix.n_cells);
+        let mut out = vec![Vec::with_capacity(matrix.n_cells); masks.len()];
+        let mut sums = vec![0.; masks.len()];
         for w in matrix.col_ptr.windows(2) {
-            let (start, end) = (w[0] as usize, w[1] as usize);
-            let mut total = 0f64;
-            let mut in_set = 0f64;
-            for (&r, &v) in matrix.row_idx[start..end]
-                .iter()
-                .zip(&matrix.values[start..end])
-            {
-                total += v.as_f64();
-                if v.as_f64() < 0.0 {
+            sums.fill(0.);
+            let mut total = 0.;
+            for i in w[0] as usize..w[1] as usize {
+                let x = matrix.values[i].as_f64();
+                total += x;
+                if x < 0. || !total.is_finite() {
                     return Err(ScioError::new(
                         ErrorCode::ValidationError,
-                        "gene fractions require nonnegative values",
+                        "fractions require nonnegative finite totals",
                     ));
                 }
-                if mask[r as usize] {
-                    in_set += v.as_f64();
+                for (sum, mask) in sums.iter_mut().zip(masks) {
+                    if mask[matrix.row_idx[i] as usize] {
+                        *sum += x;
+                    }
                 }
             }
-            out.push(if total == 0.0 {
-                0.0
-            } else {
-                (in_set / total) as f32
-            });
+            for (dest, &sum) in out.iter_mut().zip(&sums) {
+                dest.push(if total == 0. {
+                    0.
+                } else {
+                    (sum / total) as f32
+                });
+            }
         }
         Ok(out)
     }
-}
-
-fn top_fraction<T: Scalar>(vals: &[T], total: f64, scratch: &mut Vec<f64>) -> f32 {
-    if total == 0.0 || vals.is_empty() {
-        return 0.0;
-    }
-    if vals.len() <= TOP_FEATURES {
-        return 1.0;
-    }
-    scratch.clear();
-    scratch.extend(vals.iter().map(|v| v.as_f64()));
-    // Partition so the TOP_FEATURES largest values sit at the tail.
-    let pivot = scratch.len() - TOP_FEATURES;
-    scratch.select_nth_unstable_by(pivot, |a, b| a.total_cmp(b));
-    let top: f64 = scratch[pivot..].iter().sum();
-    (top / total) as f32
 }
 
 /// A declared-versus-observed count.

@@ -23,5 +23,5 @@ pub use formats::mtx10x::{MtxDatasetPaths, detect_prefix, discover};
 pub use limits::ReadLimits;
 pub use model::{
     CanonicalData, CountMismatch, ExpressionScale, IngestReport, InputMetadata, Marginals,
-    MatrixKind, MatrixStats, Provenance, ScaleEvidence, SoaCscMatrix, TOP_FEATURES,
+    MatrixKind, MatrixStats, Provenance, QcOptions, ScaleEvidence, SoaCscMatrix, TOP_FEATURES,
 };

@@ -5,7 +5,7 @@ use crate::detect::{DetectedFormat, detect_with_limits};
 use crate::error::{ErrorCode, ScioError, ScioResult};
 use crate::input_source::{InputSource, SourceVersion};
 use crate::limits::ReadLimits;
-use crate::model::{CanonicalData, InputMetadata, Marginals, MatrixStats, SoaCscMatrix};
+use crate::model::{CanonicalData, InputMetadata, Marginals, SoaCscMatrix};
 use crate::normalize::{make_labels_unique, strip_ensembl_version};
 
 /// Which feature modalities to keep when the source declares them.
@@ -106,6 +106,7 @@ pub struct Reader {
     dense_options: crate::DenseOptions,
     gene_columns: GeneColumns,
     scale: Option<crate::ExpressionScale>,
+    qc: crate::QcOptions,
     limits: ReadLimits,
     /// Metadata from one stable version of the selected source files.
     metadata: Mutex<Option<(SourceVersion, InputMetadata)>>,
@@ -120,6 +121,7 @@ impl Clone for Reader {
             dense_options: self.dense_options,
             gene_columns: self.gene_columns.clone(),
             scale: self.scale,
+            qc: self.qc.clone(),
             limits: self.limits,
             metadata: Mutex::new(None),
         }
@@ -139,6 +141,7 @@ impl Reader {
             dense_options: Default::default(),
             gene_columns: GeneColumns::default(),
             scale: None,
+            qc: Default::default(),
             limits: ReadLimits::default(),
             metadata: Mutex::new(None),
         }
@@ -188,6 +191,12 @@ impl Reader {
 
     pub fn with_expression_scale(mut self, scale: crate::ExpressionScale) -> Self {
         self.scale = Some(scale);
+        self.metadata = Mutex::new(None);
+        self
+    }
+
+    pub fn with_qc(mut self, options: crate::QcOptions) -> Self {
+        self.qc = options;
         self.metadata = Mutex::new(None);
         self
     }
@@ -282,8 +291,7 @@ impl Reader {
     /// Read values directly into the requested storage without an intermediate f32 matrix.
     pub fn read_typed<T: crate::Scalar>(&self) -> ScioResult<CanonicalData<T>> {
         let (mut metadata, matrix) = self.load::<T>(&self.resolve_source()?)?;
-        metadata.stats = MatrixStats::from_matrix(&matrix);
-        metadata.marginals = Marginals::from_matrix(&matrix);
+        (metadata.stats, metadata.marginals) = Marginals::summarize(&matrix, &self.qc);
         Ok(CanonicalData { metadata, matrix })
     }
 
@@ -303,8 +311,7 @@ impl Reader {
         version: Option<SourceVersion>,
     ) -> ScioResult<CanonicalData> {
         let (mut metadata, matrix) = self.load(source)?;
-        metadata.stats = MatrixStats::from_matrix(&matrix);
-        metadata.marginals = Marginals::from_matrix(&matrix);
+        (metadata.stats, metadata.marginals) = Marginals::summarize(&matrix, &self.qc);
         self.remember_metadata(source, version, &metadata);
         Ok(CanonicalData { metadata, matrix })
     }
