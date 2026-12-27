@@ -35,7 +35,7 @@ tracing = "0.1"
 # HDF5 1.8 through 2.x (the original 0.8 bindings reject HDF5 >= 2.0).
 [dependencies.hdf5]
 package = "hdf5-metno"
-version = "0.15"
+version = "0.15.5"
 optional = true
 
 [dev-dependencies]
