@@ -4,9 +4,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashSet;
-use tracing::warn;
 
-use super::{checked_feature_types, metadata_with_stats};
+use super::{checked_feature_types, fix_length, log_report};
 use crate::error::{ErrorCode, ScioError, ScioResult};
 use crate::limits::{ReadLimits, check_limit};
 use crate::model::{
@@ -44,12 +43,10 @@ pub fn contains_mtx_dataset(path: &Path) -> ScioResult<bool> {
 }
 
 pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
-    read_mtx(&discover(path)?, strict, ReadLimits::default()).map(metadata_with_stats)
+    super::reader(path, strict, crate::DetectedFormat::Mtx10x).read_metadata()
 }
-
 pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
-    let (_, matrix) = read_mtx(&discover(path)?, strict, ReadLimits::default())?;
-    Ok(matrix)
+    super::reader(path, strict, crate::DetectedFormat::Mtx10x).read_matrix()
 }
 
 /// Single-pass entry point used by [`Reader::read_all`].
@@ -245,79 +242,6 @@ pub(crate) fn read_shape(
 
 fn normalize_barcode_idx(idx: usize) -> String {
     crate::normalize::synth_barcode(idx)
-}
-
-/// One warning per repair category, with counts rather than per-entry noise.
-pub(crate) fn log_report(source: &Path, report: &IngestReport) {
-    let path = source.display();
-    if report.dropped_out_of_range > 0 {
-        warn!(%path, count = report.dropped_out_of_range, "dropped entries with out-of-range coordinates");
-    }
-    if report.dropped_non_finite > 0 {
-        warn!(%path, count = report.dropped_non_finite, "dropped non-finite values");
-    }
-    if report.dropped_non_finite_sums > 0 {
-        warn!(%path, count = report.dropped_non_finite_sums, "dropped coordinates with non-finite sums");
-    }
-    if report.merged_duplicates > 0 {
-        warn!(%path, count = report.merged_duplicates, "duplicate coordinates were summed");
-    }
-    if let Some(m) = report.entry_count_mismatch {
-        warn!(%path, expected = m.expected, found = m.found, "entry count does not match header");
-    }
-    if let Some(m) = report.relabeled_genes {
-        warn!(%path, expected = m.expected, found = m.found, "gene label count resized to matrix");
-    }
-    if let Some(m) = report.relabeled_gene_symbols
-        && Some(m) != report.relabeled_genes
-    {
-        warn!(%path, expected = m.expected, found = m.found, "gene symbol count resized to matrix");
-    }
-    if let Some(m) = report.relabeled_barcodes {
-        warn!(%path, expected = m.expected, found = m.found, "barcode count resized to matrix");
-    }
-    if report.transposed {
-        warn!(%path, "matrix was stored cells x genes; transposed to genes x cells");
-    }
-}
-
-/// Resizes a label vector to the matrix dimension. Returns the recorded
-/// mismatch in lenient mode; strict mode errors instead.
-pub(crate) fn fix_length(
-    out: &mut Vec<String>,
-    expected: usize,
-    strict: bool,
-    label: &'static str,
-    source: &Path,
-    synth: impl Fn(usize) -> String,
-) -> ScioResult<Option<CountMismatch>> {
-    if out.len() == expected {
-        return Ok(None);
-    }
-    let mismatch = CountMismatch {
-        expected,
-        found: out.len(),
-    };
-    if strict {
-        return Err(ScioError::new(
-            ErrorCode::DimensionMismatch,
-            format!(
-                "{} vector length {} != matrix {} count {}",
-                label,
-                out.len(),
-                label,
-                expected
-            ),
-        )
-        .with_path(source.to_path_buf()));
-    }
-    out.resize_with(expected, String::new);
-    for (i, v) in out.iter_mut().enumerate() {
-        if v.is_empty() {
-            *v = synth(i);
-        }
-    }
-    Ok(Some(mismatch))
 }
 
 /// Intermediate triplet form before canonicalization.

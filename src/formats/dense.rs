@@ -5,7 +5,6 @@
 
 use std::path::Path;
 
-use super::metadata_with_stats;
 use crate::error::{ErrorCode, ScioError, ScioResult};
 use crate::limits::ReadLimits;
 use crate::model::{IngestReport, InputMetadata, MatrixKind, Provenance, ShapeProbe, SoaCscMatrix};
@@ -31,12 +30,10 @@ pub struct DenseOptions {
 }
 
 pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
-    parse_dense_full(path, strict, ReadLimits::default(), DenseOptions::default())
-        .map(metadata_with_stats)
+    super::reader(path, strict, crate::DetectedFormat::DenseTsvCsv).read_metadata()
 }
-
 pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
-    Ok(parse_dense(path, strict, ReadLimits::default(), DenseOptions::default())?.matrix)
+    super::reader(path, strict, crate::DetectedFormat::DenseTsvCsv).read_matrix()
 }
 
 /// Single-pass entry point used by [`Reader::read_all`].
@@ -264,7 +261,7 @@ fn parse_dense(
         &mut report,
     )
     .map_err(|e| e.with_path(path))?;
-    crate::formats::mtx10x::log_report(path, &report);
+    crate::formats::log_report(path, &report);
 
     Ok(ParsedDense {
         gene_ids,

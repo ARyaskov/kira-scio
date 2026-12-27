@@ -139,15 +139,10 @@ fn brand(md: &mut InputMetadata, resolved: &Path) {
 }
 
 pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
-    let resolved = resolve_bd_input_path(path)?;
-    let mut md = crate::formats::dense::read_metadata(&resolved, strict)?;
-    brand(&mut md, &resolved);
-    Ok(md)
+    super::reader(path, strict, crate::DetectedFormat::BdRhapsodyWta).read_metadata()
 }
-
 pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
-    let resolved = resolve_bd_input_path(path)?;
-    crate::formats::dense::read_matrix(&resolved, strict)
+    super::reader(path, strict, crate::DetectedFormat::BdRhapsodyWta).read_matrix()
 }
 
 pub(crate) fn read_shape(

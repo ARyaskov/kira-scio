@@ -69,11 +69,19 @@ pub struct ReaderOptions {
     pub make_gene_labels_unique: bool,
 }
 
+impl ReaderOptions {
+    pub fn lenient() -> Self {
+        Self {
+            strict: false,
+            ..Self::default()
+        }
+    }
+}
 impl Default for ReaderOptions {
     fn default() -> Self {
         Self {
             force_format: None,
-            strict: false,
+            strict: true,
             feature_types: FeatureTypeFilter::All,
             h5ad_source: H5adSource::X,
             strip_ensembl_versions: true,
@@ -118,13 +126,7 @@ impl Clone for Reader {
 
 impl Reader {
     pub fn new(input: impl AsRef<Path>) -> Self {
-        Self::with_options(
-            input,
-            ReaderOptions {
-                strict: true,
-                ..ReaderOptions::default()
-            },
-        )
+        Self::with_options(input, ReaderOptions::default())
     }
 
     pub fn with_options(input: impl AsRef<Path>, options: ReaderOptions) -> Self {
@@ -159,6 +161,24 @@ impl Reader {
 
     pub fn with_h5ad_source(mut self, source: H5adSource) -> Self {
         self.options.h5ad_source = source;
+        self.metadata = Mutex::new(None);
+        self
+    }
+
+    pub fn with_feature_types(mut self, value: FeatureTypeFilter) -> Self {
+        self.options.feature_types = value;
+        self.metadata = Mutex::new(None);
+        self
+    }
+
+    pub fn with_ensembl_stripping(mut self, value: bool) -> Self {
+        self.options.strip_ensembl_versions = value;
+        self.metadata = Mutex::new(None);
+        self
+    }
+
+    pub fn with_strict(mut self, value: bool) -> Self {
+        self.options.strict = value;
         self.metadata = Mutex::new(None);
         self
     }

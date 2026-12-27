@@ -508,7 +508,7 @@ fn h5ad_rejects_invalid_feature_types_in_strict_shape_and_full_reads() {
     assert!(!report.is_lossless());
     assert!(!report.is_clean());
 
-    let report = Reader::with_options(&path, ReaderOptions::default())
+    let report = Reader::with_options(&path, ReaderOptions::lenient())
         .read_metadata()
         .unwrap()
         .report;

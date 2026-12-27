@@ -20,7 +20,6 @@
 
 use std::path::Path;
 
-use super::metadata_with_stats;
 use crate::error::ScioResult;
 #[cfg(not(feature = "h5ad"))]
 use crate::error::{ErrorCode, ScioError};
@@ -28,29 +27,15 @@ use crate::error::{ErrorCode, ScioError};
 use crate::model::ShapeProbe;
 use crate::model::{InputMetadata, SoaCscMatrix};
 
+#[cfg(not(feature = "h5ad"))]
 use crate::api::H5adSource;
 use crate::limits::ReadLimits;
 
 pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
-    read_all(
-        path,
-        strict,
-        &H5adSource::X,
-        &Default::default(),
-        ReadLimits::default(),
-    )
-    .map(metadata_with_stats)
+    super::reader(path, strict, crate::DetectedFormat::H5ad).read_metadata()
 }
-
 pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
-    let (_, mx) = read_all(
-        path,
-        strict,
-        &H5adSource::X,
-        &Default::default(),
-        ReadLimits::default(),
-    )?;
-    Ok(mx)
+    super::reader(path, strict, crate::DetectedFormat::H5ad).read_matrix()
 }
 
 #[cfg(not(feature = "h5ad"))]
@@ -100,7 +85,7 @@ mod imp {
         MajorAxis, check_read_buffer, compressed_to_csc, hdf5_err, matrix_dimensions, parse_err,
         read_attr_string, read_bool_dataset, read_label_vector, read_string_dataset,
     };
-    use crate::formats::mtx10x::{fix_length, log_report};
+    use crate::formats::{fix_length, log_report};
     use crate::limits::check_limit;
     use crate::model::{
         IngestReport, InputMetadata, MatrixKind, Provenance, ShapeProbe, SoaCscMatrix,

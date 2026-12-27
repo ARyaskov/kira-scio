@@ -38,7 +38,7 @@ fn mtx_counts_records_beyond_the_declared_size_in_lenient_mode() {
         &path,
         "%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 1 0\n1 1 9\n",
     );
-    let reader = Reader::with_options(&path, ReaderOptions::default());
+    let reader = Reader::with_options(&path, ReaderOptions::lenient());
     let limits = ReadLimits {
         max_entries: 1,
         ..ReadLimits::default()
@@ -273,7 +273,7 @@ fn lenient_h5ad_does_not_ignore_resource_limits_on_optional_labels() {
             .unwrap();
     }
 
-    let reader = Reader::with_options(&path, ReaderOptions::default()).with_limits(ReadLimits {
+    let reader = Reader::with_options(&path, ReaderOptions::lenient()).with_limits(ReadLimits {
         max_axis_len: 3,
         ..ReadLimits::default()
     });

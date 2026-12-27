@@ -12,7 +12,6 @@
 
 use std::path::Path;
 
-use super::metadata_with_stats;
 use crate::error::ScioResult;
 #[cfg(not(feature = "tenx-h5"))]
 use crate::error::{ErrorCode, ScioError};
@@ -22,12 +21,10 @@ use crate::model::ShapeProbe;
 use crate::model::{InputMetadata, SoaCscMatrix};
 
 pub fn read_metadata(path: &Path, strict: bool) -> ScioResult<InputMetadata> {
-    read_all(path, strict, ReadLimits::default()).map(metadata_with_stats)
+    super::reader(path, strict, crate::DetectedFormat::TenxH5).read_metadata()
 }
-
 pub fn read_matrix(path: &Path, strict: bool) -> ScioResult<SoaCscMatrix> {
-    let (_, mx) = read_all(path, strict, ReadLimits::default())?;
-    Ok(mx)
+    super::reader(path, strict, crate::DetectedFormat::TenxH5).read_matrix()
 }
 
 #[cfg(not(feature = "tenx-h5"))]
@@ -72,7 +69,7 @@ mod imp {
         MajorAxis, check_read_buffer, compressed_to_csc, hdf5_err, matrix_dimensions, parse_err,
         read_string_dataset, vector_len,
     };
-    use crate::formats::mtx10x::{fix_length, log_report};
+    use crate::formats::{fix_length, log_report};
     use crate::model::{
         IngestReport, InputMetadata, MatrixKind, Provenance, ShapeProbe, SoaCscMatrix,
     };

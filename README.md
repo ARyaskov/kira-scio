@@ -12,7 +12,7 @@
   - 10x Cell Ranger HDF5 `*_feature_bc_matrix.h5`, v2 and v3 layouts (feature `tenx-h5`)
   - loom (optional placeholder)
 - Unified canonical model:
-  - cell × gene
+  - features × cells in storage, with shape probes returning `(n_cells, n_genes)`
   - sparse CSC (SoA layout), canonical form: rows strictly increasing within a column, duplicate coordinates summed, no explicit zeros
   - deterministic ordering
 - Unified API:
@@ -112,7 +112,7 @@ let reader = Reader::with_options("/path/to/input", ReaderOptions {
 
 ## Strict and lenient mode
 
-`Reader::new` is strict. `Reader::with_options` with `strict: false` is lenient. The rules are the same for every format and are recorded in `InputMetadata::report` (`IngestReport`):
+`Reader::new` and `ReaderOptions::default()` are strict. Use `ReaderOptions::lenient()` to opt into repairs. `Reader::with_options` with `strict: false` is lenient. The rules are the same for every format and are recorded in `InputMetadata::report` (`IngestReport`):
 
 | Situation | Strict | Lenient |
 |---|---|---|

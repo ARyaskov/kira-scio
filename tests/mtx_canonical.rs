@@ -377,7 +377,7 @@ fn duplicate_sum_overflow_obeys_strictness_and_preserves_other_coordinates() {
     assert_eq!(err.code, ErrorCode::ValidationError);
     assert_eq!(err.path, Some(dir.join("matrix.mtx")));
 
-    let data = Reader::with_options(&dir, ReaderOptions::default())
+    let data = Reader::with_options(&dir, ReaderOptions::lenient())
         .read_all()
         .unwrap();
     assert_eq!(data.matrix.col_ptr(), [0, 0, 1]);
