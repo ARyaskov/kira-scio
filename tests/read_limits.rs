@@ -198,20 +198,16 @@ fn h5ad_limits_dense_entries_and_sparse_read_buffers() {
     };
     let sparse = Reader::new(h5ad_fixture("messy")).with_limits(limits);
     assert_eq!(sparse.read_shape().unwrap(), (2, 3));
-    let err = sparse.read_all().unwrap_err();
+    assert_eq!(sparse.read_matrix().unwrap().values(), [6.0, 1.0, 3.0]);
+    let err = sparse
+        .with_limits(ReadLimits {
+            max_hdf5_dataset_bytes: 15,
+            ..limits
+        })
+        .read_all()
+        .unwrap_err();
     assert_eq!(err.code, ErrorCode::ResourceLimit);
     assert!(err.message.contains("HDF5 read buffer size"));
-    assert_eq!(
-        sparse
-            .with_limits(ReadLimits {
-                max_hdf5_dataset_bytes: 40,
-                ..limits
-            })
-            .read_matrix()
-            .unwrap()
-            .values(),
-        [6.0, 1.0, 3.0]
-    );
 }
 
 #[cfg(feature = "h5ad")]

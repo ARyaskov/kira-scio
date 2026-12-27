@@ -229,11 +229,13 @@ mod hdf {
                 let values = if let Some(cols) = cols {
                     ds.read_slice_2d::<$ty, _>((range, cols))
                         .map_err(fail)?
-                        .into_raw_vec()
+                        .into_iter()
+                        .collect::<Vec<_>>()
                 } else {
                     ds.read_slice_1d::<$ty, _>(range)
                         .map_err(fail)?
-                        .into_raw_vec()
+                        .into_iter()
+                        .collect::<Vec<_>>()
                 };
                 values
                     .into_iter()

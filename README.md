@@ -171,6 +171,10 @@ Supported layouts:
 
 `ReaderOptions::h5ad_source` selects `/X`, `raw/X` or `layers/<name>`. In lenient mode, label counts are repaired against the selected matrix shape. Missing barcodes and gene IDs receive placeholders. Missing symbols fall back to the corresponding gene IDs. `.h5ad.gz` must be decompressed first.
 
+Sparse HDF5 pointers, indices and values are read in bounded slices. AnnData
+CSC uses a counting pass followed by a scatter pass. The complete output,
+validated pointers and column scratch storage are outside the per-buffer limit.
+
 Dense matrices are read in blocks of cells and appended directly to CSC.
 The HDF5 buffer limit applies to each block and must accommodate at least one
 row for nonempty matrices. The entry limit still applies to the full shape.
