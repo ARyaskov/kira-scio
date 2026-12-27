@@ -180,3 +180,22 @@ fn partially_declared_mtx_feature_types_follow_strictness() {
         Some("missing feature type at row 2")
     );
 }
+
+#[test]
+fn typed_split_preserves_cell_order_and_local_qc() {
+    let d = multimodal("split");
+    let mut split = Reader::new(&d).read_modalities::<u64>().unwrap();
+    assert_eq!(split.len(), 2);
+    let rna = split.remove("Gene Expression").unwrap();
+    let adt = split.remove("Antibody Capture").unwrap();
+    assert_eq!(rna.metadata.barcodes, adt.metadata.barcodes);
+    assert_eq!(rna.metadata.stats.exact_total, Some(13));
+    assert_eq!(adt.metadata.stats.exact_total, Some(170000));
+    assert_eq!(adt.matrix.values(), [90000, 80000]);
+    assert_eq!(adt.metadata.report.excluded_features, 2);
+    write(&d.join("features.tsv"), "G1\tA\nG2\tB\nG3\tC\n");
+    let reader = Reader::new(&d).require_feature_types(true);
+    assert!(reader.read_shape().is_err());
+    assert!(reader.read_all().is_err());
+    assert!(Reader::new(&d).read_modalities::<f64>().is_err());
+}

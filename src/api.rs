@@ -107,6 +107,7 @@ pub struct Reader {
     gene_columns: GeneColumns,
     scale: Option<crate::ExpressionScale>,
     qc: crate::QcOptions,
+    require_types: bool,
     limits: ReadLimits,
     /// Metadata from one stable version of the selected source files.
     metadata: Mutex<Option<(SourceVersion, InputMetadata)>>,
@@ -122,6 +123,7 @@ impl Clone for Reader {
             gene_columns: self.gene_columns.clone(),
             scale: self.scale,
             qc: self.qc.clone(),
+            require_types: self.require_types,
             limits: self.limits,
             metadata: Mutex::new(None),
         }
@@ -142,6 +144,7 @@ impl Reader {
             gene_columns: GeneColumns::default(),
             scale: None,
             qc: Default::default(),
+            require_types: false,
             limits: ReadLimits::default(),
             metadata: Mutex::new(None),
         }
@@ -201,6 +204,12 @@ impl Reader {
         self
     }
 
+    pub fn require_feature_types(mut self, required: bool) -> Self {
+        self.require_types = required;
+        self.metadata = Mutex::new(None);
+        self
+    }
+
     /// Sets the input resource limits and discards any cached reads.
     pub fn with_limits(mut self, limits: ReadLimits) -> Self {
         self.limits = limits;
@@ -239,6 +248,7 @@ impl Reader {
             }
             DetectedFormat::Loom => crate::formats::loom::read_shape(&self.input)?,
         };
+        self.check_types(probe.feature_types.as_deref(), probe.n_genes)?;
         let n_genes = match (&self.options.feature_types, probe.feature_types.as_ref()) {
             (FeatureTypeFilter::All, _) | (_, None) => probe.n_genes,
             (filter, Some(types)) => types.iter().filter(|t| filter.keeps(t)).count(),
@@ -337,8 +347,56 @@ impl Reader {
         &self,
         source: &InputSource,
     ) -> ScioResult<(InputMetadata, SoaCscMatrix<T>)> {
+        let (mut metadata, mut matrix) = self.load_raw(source)?;
+        self.apply_feature_filter(&mut metadata, &mut matrix)?;
+        self.finalize_labels(&mut metadata);
+        Ok((metadata, matrix))
+    }
+
+    fn check_types(&self, types: Option<&[String]>, n: usize) -> ScioResult<()> {
+        if self.require_types
+            && types.is_none_or(|ts| ts.len() != n || ts.iter().any(|s| s.trim().is_empty()))
+        {
+            return Err(ScioError::new(
+                ErrorCode::ValidationError,
+                "complete feature types required",
+            )
+            .with_path(&self.input));
+        }
+        Ok(())
+    }
+
+    /// Split the selected modalities from one parse. Keys use the first spelling
+    /// in the input. Each matrix keeps the original cell axis, including empty cells.
+    pub fn read_modalities<T: crate::Scalar>(
+        &self,
+    ) -> ScioResult<std::collections::BTreeMap<String, CanonicalData<T>>> {
+        let reader = self.clone().require_feature_types(true);
+        let (raw, matrix) = reader.load_raw(&reader.resolve_source()?)?;
+        let types = raw.feature_types.as_ref().expect("types validated");
+        let mut names = std::collections::BTreeMap::new();
+        for name in types.iter().filter(|t| self.options.feature_types.keeps(t)) {
+            names.entry(name.to_ascii_lowercase()).or_insert(name);
+        }
+        let mut out = std::collections::BTreeMap::new();
+        for name in names.into_values() {
+            let keep: Vec<_> = types.iter().map(|t| t.eq_ignore_ascii_case(name)).collect();
+            let matrix = matrix.retain_genes(&keep)?;
+            let mut metadata = raw.clone();
+            Self::filter_labels(&mut metadata, &keep, matrix.n_genes());
+            self.finalize_labels(&mut metadata);
+            (metadata.stats, metadata.marginals) = Marginals::summarize(&matrix, &self.qc);
+            out.insert(name.clone(), CanonicalData { metadata, matrix });
+        }
+        Ok(out)
+    }
+
+    fn load_raw<T: crate::Scalar>(
+        &self,
+        source: &InputSource,
+    ) -> ScioResult<(InputMetadata, SoaCscMatrix<T>)> {
         let strict = self.options.strict;
-        let (mut metadata, mut matrix) = match source {
+        let (mut metadata, matrix) = match source {
             InputSource::Mtx(dataset) => {
                 crate::formats::mtx10x::read_mtx::<T>(dataset, strict, self.limits)?
             }
@@ -423,8 +481,7 @@ impl Reader {
             }
             _ => {}
         }
-        self.apply_feature_filter(&mut metadata, &mut matrix)?;
-        self.finalize_labels(&mut metadata);
+        self.check_types(metadata.feature_types.as_deref(), metadata.n_genes)?;
         Ok((metadata, matrix))
     }
 
@@ -522,20 +579,25 @@ impl Reader {
         *matrix = matrix
             .retain_genes(&keep)
             .map_err(|e| e.with_path(self.input.clone()))?;
-        let filter = |v: &Vec<String>| -> Vec<String> {
-            v.iter()
-                .zip(&keep)
-                .filter(|(_, k)| **k)
-                .map(|(s, _)| s.clone())
-                .collect()
-        };
-        metadata.var_index = metadata.var_index.as_ref().map(filter);
-        metadata.gene_ids = filter(&metadata.gene_ids);
-        metadata.gene_symbols = filter(&metadata.gene_symbols);
-        metadata.feature_types = Some(filter(types));
-        metadata.n_genes = matrix.n_genes();
-        metadata.report.excluded_features = excluded;
+        Self::filter_labels(metadata, &keep, matrix.n_genes());
         Ok(())
+    }
+
+    fn filter_labels(metadata: &mut InputMetadata, keep: &[bool], n: usize) {
+        let filter = |v: &mut Vec<String>| {
+            let mut it = keep.iter();
+            v.retain(|_| it.next().copied().unwrap_or(false));
+        };
+        if let Some(index) = &mut metadata.var_index {
+            filter(index);
+        }
+        filter(&mut metadata.gene_ids);
+        filter(&mut metadata.gene_symbols);
+        if let Some(types) = &mut metadata.feature_types {
+            filter(types);
+        }
+        metadata.report.excluded_features = metadata.n_genes - n;
+        metadata.n_genes = n;
     }
 }
 
