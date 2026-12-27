@@ -25,8 +25,10 @@ pub(crate) fn detect_with_limits(path: &Path, limits: ReadLimits) -> ScioResult<
         if crate::formats::mtx10x::contains_mtx_dataset(path)? {
             return Ok(DetectedFormat::Mtx10x);
         }
-        if crate::formats::bd_rhapsody::resolve_bd_input_path(path).is_ok() {
-            return Ok(DetectedFormat::BdRhapsodyWta);
+        match crate::formats::bd_rhapsody::resolve_bd_input_path(path) {
+            Ok(_) => return Ok(DetectedFormat::BdRhapsodyWta),
+            Err(e) if e.code != ErrorCode::MissingFile => return Err(e),
+            Err(_) => {}
         }
         return Err(ScioError::new(
             ErrorCode::UnsupportedFormat,

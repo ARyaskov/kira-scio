@@ -5,7 +5,7 @@
 //! `*_raw_counts.tsv[.gz]`, then Sequence Analysis Pipeline tables
 //! `*_DBEC_MolsPerCell.csv[.gz]` (recommended by BD for downstream analysis),
 //! `*_RSEC_MolsPerCell.csv[.gz]`, and finally any other `*_MolsPerCell.csv[.gz]`.
-//! Ties within a class resolve by lexicographic file name for determinism.
+//! Ambiguous sample choices require an explicit file path.
 
 use std::path::{Path, PathBuf};
 
@@ -15,6 +15,8 @@ use crate::model::{InputMetadata, MatrixKind, ShapeProbe, SoaCscMatrix};
 
 /// Priority class of a BD count-table file name; lower sorts first.
 fn bd_candidate_rank(lower_name: &str) -> Option<u8> {
+    let normalized = lower_name.replace("_molspercell_unfiltered.", "_molspercell.");
+    let lower_name = normalized.as_str();
     let is_table = |stem: &str| {
         lower_name.ends_with(&format!("{stem}.csv"))
             || lower_name.ends_with(&format!("{stem}.csv.gz"))
@@ -64,6 +66,36 @@ pub fn resolve_bd_input_path(path: &Path) -> ScioResult<PathBuf> {
         }
     }
     candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let sample = |name: &str| {
+        let lower = name.to_ascii_lowercase();
+        [
+            "_dbec_molspercell",
+            "_rsec_molspercell",
+            "_molspercell",
+            "_raw_counts",
+        ]
+        .iter()
+        .find_map(|marker| {
+            lower
+                .rsplit_once(marker)
+                .map(|(prefix, _)| name[..prefix.len()].to_string())
+        })
+    };
+    if let Some((rank, first, _)) = candidates.first()
+        && (candidates.get(1).is_some_and(|next| next.0 == *rank)
+            || candidates
+                .iter()
+                .filter_map(|(_, name, _)| sample(name))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                > 1)
+    {
+        return Err(ScioError::new(
+            ErrorCode::ValidationError,
+            format!("ambiguous BD input including {first}; specify a file"),
+        )
+        .with_path(path));
+    }
     candidates
         .into_iter()
         .next()

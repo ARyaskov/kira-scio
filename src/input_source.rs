@@ -17,9 +17,9 @@ pub(crate) enum InputSource {
 }
 
 impl InputSource {
-    pub(crate) fn resolve(path: &Path, format: DetectedFormat) -> ScioResult<Self> {
+    pub(crate) fn resolve(path: &Path, format: DetectedFormat, shared: bool) -> ScioResult<Self> {
         match format {
-            DetectedFormat::Mtx10x => mtx10x::discover(path).map(Self::Mtx),
+            DetectedFormat::Mtx10x => mtx10x::resolve_dataset(path, shared).map(Self::Mtx),
             DetectedFormat::BdRhapsodyWta => bd_rhapsody::resolve_bd_input_path(path).map(Self::Bd),
             DetectedFormat::DenseTsvCsv => Ok(Self::Dense(path.to_path_buf())),
             DetectedFormat::H5ad => Ok(Self::H5ad(path.to_path_buf())),

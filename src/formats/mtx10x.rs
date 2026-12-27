@@ -154,6 +154,8 @@ pub(crate) fn read_mtx(
             }
             .to_string(),
             dataset_prefix: ds.prefix.clone(),
+            feature_path: features_path.map(Path::to_owned),
+            barcode_path: ds.barcodes.clone(),
             matrix_kind: MatrixKind::from_path(&ds.matrix),
             source_path: ds.matrix.clone(),
             matrix_source: None,
@@ -165,8 +167,13 @@ pub(crate) fn read_mtx(
 
 /// Dimensions from the Matrix Market header plus the label files, applying
 /// the same transposition rule as [`read_mtx`], without reading entries.
-pub(crate) fn read_shape(path: &Path, strict: bool, limits: ReadLimits) -> ScioResult<ShapeProbe> {
-    let ds = discover(path)?;
+pub(crate) fn read_shape(
+    path: &Path,
+    strict: bool,
+    limits: ReadLimits,
+    shared: bool,
+) -> ScioResult<ShapeProbe> {
+    let ds = resolve_dataset(path, shared)?;
     let mut input = TextInput::open(&ds.matrix, limits)?;
     let mut buffer = Vec::new();
     let mut n_rows = None::<usize>;
@@ -725,6 +732,9 @@ fn parse_barcodes(
 /// holds several prefixed datasets is not ambiguous. Given a directory, the
 /// files must agree on a single prefix.
 pub fn discover(path: &Path) -> ScioResult<MtxDatasetPaths> {
+    resolve_dataset(path, false)
+}
+pub(crate) fn resolve_dataset(path: &Path, shared: bool) -> ScioResult<MtxDatasetPaths> {
     let (input_dir, explicit_prefix) = if path.is_dir() {
         (path.to_path_buf(), None)
     } else {
@@ -762,6 +772,15 @@ pub fn discover(path: &Path) -> ScioResult<MtxDatasetPaths> {
             prefixes.insert(p.to_string());
         }
     }
+    let has =
+        |name: &str| entries.contains_key(name) || entries.contains_key(&format!("{name}.gz"));
+    if explicit_prefix.is_none() && !prefixes.is_empty() && has("matrix.mtx") {
+        return Err(ScioError::new(
+            ErrorCode::ValidationError,
+            "mixed dataset prefixes; specify a matrix file",
+        )
+        .with_path(path));
+    }
     let prefix = match &explicit_prefix {
         Some(p) => p.clone(),
         None if prefixes.len() > 1 => {
@@ -786,8 +805,10 @@ pub fn discover(path: &Path) -> ScioResult<MtxDatasetPaths> {
             candidates.push(format!("{p}.{base}"));
             candidates.push(format!("{p}.{base}.gz"));
         }
-        candidates.push(base.to_string());
-        candidates.push(format!("{base}.gz"));
+        if prefix.is_none() || (shared && base != "matrix.mtx") {
+            candidates.push(base.to_string());
+            candidates.push(format!("{base}.gz"));
+        }
         for c in candidates {
             if let Some(p) = entries.get(&c) {
                 return Some(p.clone());
@@ -812,6 +833,24 @@ pub fn discover(path: &Path) -> ScioResult<MtxDatasetPaths> {
     let genes = lookup("genes.tsv");
     let barcodes = lookup("barcodes.tsv");
 
+    if prefix.is_some()
+        && !shared
+        && ((barcodes.is_none() && has("barcodes.tsv"))
+            || (genes.is_none() && features.is_none() && (has("features.tsv") || has("genes.tsv"))))
+    {
+        return Err(ScioError::new(
+            ErrorCode::ValidationError,
+            "unprefixed annotations require explicit shared labels",
+        )
+        .with_path(&matrix));
+    }
+    if barcodes.is_none() && has("samples.tsv") {
+        return Err(ScioError::new(
+            ErrorCode::UnsupportedFormat,
+            "sample columns are not cell barcodes",
+        )
+        .with_path(&matrix));
+    }
     Ok(MtxDatasetPaths {
         input_dir,
         prefix,

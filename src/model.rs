@@ -624,6 +624,8 @@ pub struct Provenance {
     pub dialect: String,
     /// Prefix of a prefixed MEX triplet (`<prefix>_matrix.mtx`).
     pub dataset_prefix: Option<String>,
+    pub feature_path: Option<std::path::PathBuf>,
+    pub barcode_path: Option<std::path::PathBuf>,
     /// Raw (all droplets) or filtered (called cells), when the naming says.
     pub matrix_kind: MatrixKind,
     /// Matrix read from an AnnData file: `X`, `raw/X` or `layers/<name>`.

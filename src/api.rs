@@ -86,6 +86,7 @@ impl Default for ReaderOptions {
 pub struct Reader {
     input: PathBuf,
     options: ReaderOptions,
+    shared_labels: bool,
     limits: ReadLimits,
     /// Metadata from one stable version of the selected source files.
     metadata: Mutex<Option<(SourceVersion, InputMetadata)>>,
@@ -96,6 +97,7 @@ impl Clone for Reader {
         Self {
             input: self.input.clone(),
             options: self.options.clone(),
+            shared_labels: self.shared_labels,
             limits: self.limits,
             metadata: Mutex::new(None),
         }
@@ -117,9 +119,16 @@ impl Reader {
         Self {
             input: input.as_ref().to_path_buf(),
             options,
+            shared_labels: false,
             limits: ReadLimits::default(),
             metadata: Mutex::new(None),
         }
+    }
+
+    pub fn with_shared_labels(mut self, enabled: bool) -> Self {
+        self.shared_labels = enabled;
+        self.metadata = Mutex::new(None);
+        self
     }
 
     /// Sets the input resource limits and discards any cached reads.
@@ -135,9 +144,12 @@ impl Reader {
     /// declared feature types are rejected in strict mode.
     pub fn read_shape(&self) -> ScioResult<(usize, usize)> {
         let probe = match self.detected_format()? {
-            DetectedFormat::Mtx10x => {
-                crate::formats::mtx10x::read_shape(&self.input, self.options.strict, self.limits)?
-            }
+            DetectedFormat::Mtx10x => crate::formats::mtx10x::read_shape(
+                &self.input,
+                self.options.strict,
+                self.limits,
+                self.shared_labels,
+            )?,
             DetectedFormat::BdRhapsodyWta => {
                 crate::formats::bd_rhapsody::read_shape(&self.input, self.limits)?
             }
@@ -198,7 +210,7 @@ impl Reader {
     }
 
     fn resolve_source(&self) -> ScioResult<InputSource> {
-        InputSource::resolve(&self.input, self.detected_format()?)
+        InputSource::resolve(&self.input, self.detected_format()?, self.shared_labels)
     }
 
     fn load_with_metadata(

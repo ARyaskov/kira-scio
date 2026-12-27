@@ -274,6 +274,8 @@ mod imp {
                 }
                 .to_string(),
                 dataset_prefix: None,
+                feature_path: None,
+                barcode_path: None,
                 matrix_kind: MatrixKind::from_path(path),
                 matrix_source: None,
             },
