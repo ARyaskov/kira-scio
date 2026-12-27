@@ -47,7 +47,8 @@ impl<'a> TextInput<'a> {
         })
     }
 
-    pub(crate) fn next(&mut self, buffer: &mut Vec<u8>) -> ScioResult<bool> {
+    /// Reads a physical line without dropping its terminator.
+    pub(crate) fn next_raw(&mut self, buffer: &mut Vec<u8>) -> ScioResult<bool> {
         buffer.clear();
         let limit = self.remaining.min(self.limits.max_line_bytes as u64);
         let count = (&mut self.reader)
@@ -69,6 +70,11 @@ impl<'a> TextInput<'a> {
             ));
         }
         self.remaining -= count as u64;
+        Ok(count != 0)
+    }
+
+    pub(crate) fn next(&mut self, buffer: &mut Vec<u8>) -> ScioResult<bool> {
+        let found = self.next_raw(buffer)?;
         // Match BufRead::lines: remove LF and an immediately preceding CR.
         if buffer.last() == Some(&b'\n') {
             buffer.pop();
@@ -76,7 +82,7 @@ impl<'a> TextInput<'a> {
                 buffer.pop();
             }
         }
-        Ok(count != 0)
+        Ok(found)
     }
 
     pub(crate) fn next_str<'b>(&mut self, buffer: &'b mut Vec<u8>) -> ScioResult<Option<&'b str>> {

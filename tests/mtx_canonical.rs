@@ -399,3 +399,22 @@ fn duplicate_sum_can_recover_from_intermediate_overflow() {
     assert_eq!(data.matrix.values(), [3e38_f32]);
     assert!(data.metadata.report.is_lossless());
 }
+
+#[test]
+fn declared_fields_and_record_widths_are_binding() {
+    for (field, record) in [
+        ("integer", "1 1 1.5"),
+        ("integer", "1 1 1 2"),
+        ("real", "1 1 2 3"),
+        ("pattern", "1 1 3"),
+    ] {
+        let d = dataset(
+            "field_contract",
+            &format!("%%MatrixMarket matrix coordinate {field} general\n2 2 1\n{record}\n"),
+        );
+        assert_eq!(
+            Reader::new(&d).read_matrix().unwrap_err().code,
+            ErrorCode::ParseError
+        );
+    }
+}

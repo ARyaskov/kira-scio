@@ -282,7 +282,12 @@ fn parse_banner(line: &str, source: &Path) -> ScioResult<MtxField> {
     let object = it.next().unwrap_or_default();
     let format = it.next().unwrap_or_default();
     let field = it.next().unwrap_or_default();
-    let symmetry = it.next().unwrap_or_else(|| "general".to_string());
+    let symmetry = it
+        .next()
+        .ok_or_else(|| unsupported("missing Matrix Market symmetry".into()))?;
+    if it.next().is_some() {
+        return Err(unsupported("unexpected Matrix Market banner field".into()));
+    }
     if object != "matrix" {
         return Err(unsupported(format!(
             "Matrix Market object `{object}` is not supported (expected `matrix`)"
@@ -435,6 +440,9 @@ fn parse_matrix_market(source: &Path, strict: bool, limits: ReadLimits) -> ScioR
                 None if strict => return Err(header_err(source, line_no - 1)),
                 None => {}
             }
+            if strict && take_token(&mut cur).is_some() {
+                return Err(malformed("header", line_no));
+            }
             n_rows = Some(r);
             n_cols = Some(c);
             continue;
@@ -451,12 +459,18 @@ fn parse_matrix_market(source: &Path, strict: bool, limits: ReadLimits) -> ScioR
             .and_then(parse_uint)
             .ok_or_else(|| malformed("coordinate", line_no))?;
         let val = match field {
+            MtxField::Integer if strict => take_token(&mut cur)
+                .and_then(parse_int_value)
+                .ok_or_else(|| malformed("integer value", line_no))?,
             MtxField::Pattern => 1.0,
             f => take_token(&mut cur)
                 .and_then(|tok| parse_value(tok, f))
                 .ok_or_else(|| malformed("value", line_no))?,
         };
 
+        if strict && take_token(&mut cur).is_some() {
+            return Err(malformed("entry width", line_no));
+        }
         if row_1 == 0 || col_1 == 0 {
             return Err(ScioError::new(
                 ErrorCode::ValidationError,
@@ -603,7 +617,13 @@ fn parse_features(
         && path
             .file_name()
             .and_then(|f| f.to_str())
-            .map(|name| name.starts_with("genes.tsv"))
+            .map(|name| {
+                name.starts_with("genes.tsv")
+                    || name.ends_with("_genes.tsv")
+                    || name.ends_with(".genes.tsv")
+                    || name.ends_with("_genes.tsv.gz")
+                    || name.ends_with(".genes.tsv.gz")
+            })
             .unwrap_or(false)
         && let Some(line_no) = single_column_row
     {

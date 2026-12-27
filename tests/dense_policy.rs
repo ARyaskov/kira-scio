@@ -43,6 +43,7 @@ fn explicit_zero_fill_counts_only_missing_values_for_dense_and_bd_tables() {
         let path = dir.file(name, data);
         let reader = Reader::new(&path).with_dense_options(DenseOptions {
             missing_values: MissingValuePolicy::TreatAsZero,
+            ..DenseOptions::default()
         });
         assert_eq!(reader.read_shape().unwrap(), (2, 3));
         let data = reader.read_all().unwrap();
@@ -63,6 +64,7 @@ fn zero_fill_does_not_accept_excess_fields() {
     let path = dir.file("matrix.csv", "gene,C1\nG1,0,3\n");
     let reader = Reader::new(&path).with_dense_options(DenseOptions {
         missing_values: MissingValuePolicy::TreatAsZero,
+        ..DenseOptions::default()
     });
     assert_eq!(reader.read_shape().unwrap_err().code, ErrorCode::ParseError);
     assert_eq!(reader.read_all().unwrap_err().code, ErrorCode::ParseError);
