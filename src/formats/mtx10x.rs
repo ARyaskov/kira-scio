@@ -800,7 +800,7 @@ pub(crate) fn resolve_dataset(path: &Path, shared: bool) -> ScioResult<MtxDatase
             .parent()
             .ok_or_else(|| ScioError::new(ErrorCode::InvalidInputPath, "input has no parent"))?
             .to_path_buf();
-        let dir = if dir.as_os_str().is_empty() {
+        let dir = if dir.is_empty() {
             PathBuf::from(".")
         } else {
             dir

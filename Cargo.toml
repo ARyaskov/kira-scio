@@ -3,7 +3,7 @@ name = "kira-scio"
 description = "Deterministic single-cell count-matrix ingestion: 10x MTX and .h5, AnnData .h5ad, BD Rhapsody and dense tables into canonical CSC with QC marginals."
 version = "0.4.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100.1"
 license = "MIT"
 repository = "https://github.com/ARyaskov/kira-scio"
 keywords = [
@@ -30,7 +30,6 @@ unicode-normalization = "0.1"
 thiserror = "2"
 rustc-hash = "2"
 tracing = "0.1"
-itoa = "1"
 
 # `hdf5-metno` is the maintained fork of the `hdf5` crate; it supports
 # HDF5 1.8 through 2.x (the original 0.8 bindings reject HDF5 >= 2.0).

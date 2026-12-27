@@ -8,7 +8,7 @@ pub const UTF8_BOM: char = '\u{feff}';
 /// Strips a leading UTF-8 BOM (written by Excel and some Windows tools).
 /// Apply to the first line of a text file only.
 pub fn strip_bom(line: &str) -> &str {
-    line.strip_prefix(UTF8_BOM).unwrap_or(line)
+    line.trim_prefix(UTF8_BOM)
 }
 
 pub fn normalize_barcode(raw: &str, idx: usize) -> String {
@@ -29,22 +29,12 @@ pub fn synth_gene(idx: usize) -> String {
 
 fn synth_padded(prefix: &'static str, value: usize) -> String {
     const WIDTH: usize = 8;
-    let mut buf = itoa::Buffer::new();
-    let s = buf.format(value).as_bytes();
-    let n = s.len();
-    if n >= WIDTH {
-        let mut out = String::with_capacity(prefix.len() + n);
-        out.push_str(prefix);
-        out.push_str(std::str::from_utf8(s).unwrap());
-        return out;
-    }
-    let pad = WIDTH - n;
-    let mut out = String::with_capacity(prefix.len() + WIDTH);
+    let mut buffer = std::fmt::NumBuffer::new();
+    let digits = value.format_into(&mut buffer);
+    let mut out = String::with_capacity(prefix.len() + WIDTH.max(digits.len()));
     out.push_str(prefix);
-    for _ in 0..pad {
-        out.push('0');
-    }
-    out.push_str(std::str::from_utf8(s).unwrap());
+    out.extend(std::iter::repeat_n('0', WIDTH.saturating_sub(digits.len())));
+    out.push_str(digits);
     out
 }
 
@@ -148,12 +138,18 @@ mod tests {
         assert_eq!(strip_bom("gene\tC1"), "gene\tC1");
         assert_eq!(strip_bom("a\u{feff}b"), "a\u{feff}b");
         assert_eq!(strip_bom(""), "");
+        assert_eq!(strip_bom("\u{feff}\u{feff}x"), "\u{feff}x");
     }
 
     #[test]
     fn synth_barcode_is_zero_padded() {
         assert_eq!(synth_barcode(0), "cell_00000001");
         assert_eq!(synth_barcode(9), "cell_00000010");
+        assert_eq!(synth_barcode(99_999_998), "cell_99999999");
+        assert_eq!(
+            synth_barcode(usize::MAX - 1),
+            format!("cell_{}", usize::MAX)
+        );
         assert_eq!(synth_barcode(99_999_999), "cell_100000000");
     }
 

@@ -1,5 +1,7 @@
 # kira-scio
 
+Requires Rust 1.100.1 or newer. The default toolchain can follow stable.
+
 `kira-scio` is a standalone **library crate** for deterministic single-cell input ingestion in the Kira stack.
 
 ## Scope

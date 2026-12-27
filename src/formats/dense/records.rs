@@ -42,7 +42,7 @@ impl<'a> Records<'a> {
             .and_then(|name| name.to_str())
             .unwrap_or_default();
         let name = name.to_ascii_lowercase();
-        let uncompressed = name.strip_suffix(".gz").unwrap_or(&name);
+        let uncompressed = name.trim_suffix(".gz");
         let delimiter = if uncompressed.ends_with(".csv") {
             Some(b',')
         } else if uncompressed.ends_with(".tsv") {
@@ -81,7 +81,7 @@ impl<'a> Records<'a> {
                 &self.physical_line
             };
             let content = match raw.strip_suffix(b"\n") {
-                Some(without_lf) => without_lf.strip_suffix(b"\r").unwrap_or(without_lf),
+                Some(without_lf) => without_lf.trim_suffix(b"\r"),
                 None => raw,
             };
             if self.record.is_empty() {
