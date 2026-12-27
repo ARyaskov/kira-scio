@@ -90,3 +90,17 @@ fn rejects_noncanonical_rows_and_values() {
         assert_eq!(error.code, ErrorCode::ValidationError);
     }
 }
+
+#[test]
+fn transfer_keeps_typed_buffer_identity() {
+    let m =
+        kira_scio::SoaCscMatrix::try_from_csc(1, 2, vec![0, 1], vec![1], vec![u64::MAX]).unwrap();
+    let ptrs = (
+        m.col_ptr().as_ptr(),
+        m.row_idx().as_ptr(),
+        m.values().as_ptr(),
+    );
+    let (p, r, v) = m.into_parts();
+    assert_eq!(ptrs, (p.as_ptr(), r.as_ptr(), v.as_ptr()));
+    assert_eq!(v, [u64::MAX]);
+}

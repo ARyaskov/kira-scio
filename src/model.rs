@@ -80,6 +80,12 @@ impl<T: Scalar> SoaCscMatrix<T> {
         &self.values
     }
 
+    /// Move the validated CSC buffers into a consumer without allocating.
+    /// Read the shape first. Offsets delimit cells and indices denote features.
+    pub fn into_parts(self) -> (Vec<u64>, Vec<u32>, Vec<T>) {
+        (self.col_ptr, self.row_idx, self.values)
+    }
+
     /// Checks the dimensions, column offsets, row ordering and stored values.
     pub fn validate(&self) -> ScioResult<()> {
         Self::check_dims(self.n_cells, self.n_genes)?;

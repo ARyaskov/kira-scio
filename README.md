@@ -41,6 +41,14 @@ let library_size = &all.metadata.marginals.cell_total_counts;
 let genes_detected = &all.metadata.marginals.cell_n_features;
 ```
 
+See the [0.4 migration guide](docs/migration.md) for typed CSC integration.
+For exact counts use `read_typed::<u64>()` or `read_typed::<u32>()`.
+Use `read_modalities::<u64>()` to split a labeled assay in one parse,
+or `require_feature_types(true)` to reject unclassified inputs.
+`with_qc(QcOptions::sums_only())` skips ranking and detection.
+`QcOptions::scanpy()` requests top 50, 100, 200 and 500 fractions.
+Signed matrices have no concentration fractions.
+
 Use `read_all()` when you need both the matrix and metadata from one parse.
 Use `read_matrix()` when you only need the matrix.
 
@@ -86,7 +94,7 @@ let reader = Reader::with_options("/path/to/input", ReaderOptions {
     force_format: None,
     // Keep only `Gene Expression` rows of a Feature Barcoding matrix.
     feature_types: FeatureTypeFilter::GeneExpression,
-    // For h5ad: read raw counts from `raw/X` instead of a normalized `X`.
+    // Select the AnnData snapshot. Confirm units with its producer.
     h5ad_source: H5adSource::RawX,
     // Keep Ensembl ids exactly as written (the default).
     strip_ensembl_versions: false,
