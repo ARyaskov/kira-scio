@@ -1,8 +1,19 @@
 # kira-scio
 
-Requires Rust 1.100.1 or newer. The default toolchain can follow stable.
+`kira-scio` is a Rust library for loading single-cell expression data. It reads
+10x, BD Rhapsody and tabular counts into a sparse feature-by-cell matrix with
+aligned labels and QC summaries. Use it to prepare inputs for single-cell analysis
+pipelines.
 
-`kira-scio` is a standalone **library crate** for deterministic single-cell input ingestion in the Kira stack.
+## Install
+
+Add the library from [crates.io](https://crates.io/crates/kira-scio) in your Rust project.
+
+```sh
+cargo add kira-scio
+```
+
+Requires Rust 1.100.1 or newer. The default toolchain can follow stable.
 
 ## Scope
 
